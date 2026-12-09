@@ -50,14 +50,19 @@ interface WhatsAppLiveCanvasProps {
   syncStatus: FirebaseSyncStatus;
   operator: OperatorProfile;
   soundEnabled: boolean;
+  localBridgeUrl: string;
+  noaAutoReplyEnabled: boolean;
   onToggleSound: () => void;
+  onChangeLocalBridgeUrl: (url: string) => void;
+  onSyncLocalBridge: (customUrl?: string) => Promise<{ ok: boolean; whatsappReady: boolean; count: number }>;
+  onToggleGlobalNoaAutoReply: (enabled: boolean) => Promise<{ ok: boolean; error?: string }>;
   onUpdateChatSettings: (
     chatId: string,
     patch: { workMode?: ChatWorkMode; parallelRule?: ParallelInterventionRule; markRead?: boolean }
   ) => Promise<{ ok: boolean; error?: string }>;
   onSendMessage: (
     opts: SendMessageOptions
-  ) => Promise<{ ok: boolean; error?: string; message?: FirebaseMessageRecord }>;
+  ) => Promise<{ ok: boolean; error?: string; message?: FirebaseMessageRecord; deliveredToBridge?: boolean }>;
   onRecordTelemetry: (latencyMs: number) => void;
 }
 
@@ -214,7 +219,12 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
   syncStatus,
   operator,
   soundEnabled,
+  localBridgeUrl,
+  noaAutoReplyEnabled,
   onToggleSound,
+  onChangeLocalBridgeUrl,
+  onSyncLocalBridge,
+  onToggleGlobalNoaAutoReply,
   onUpdateChatSettings,
   onSendMessage,
   onRecordTelemetry,
@@ -228,6 +238,10 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
   const [isSending, setIsSending] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [expandedTraceIds, setExpandedTraceIds] = useState<Record<string, boolean>>({});
+  const [showBridgePanel, setShowBridgePanel] = useState(false);
+  const [bridgeInputUrl, setBridgeInputUrl] = useState(localBridgeUrl || 'http://localhost:3001');
+  const [isBridgeSyncing, setIsBridgeSyncing] = useState(false);
+  const [isTogglingAutoReply, setIsTogglingAutoReply] = useState(false);
   const [incomingToast, setIncomingToast] = useState<{
     chatId: string;
     senderName: string;
@@ -237,6 +251,10 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const prevTotalMessagesRef = useRef<number>(0);
+
+  useEffect(() => {
+    setBridgeInputUrl(localBridgeUrl || 'http://localhost:3001');
+  }, [localBridgeUrl]);
 
   const selectedChat = useMemo(
     () => chats.find((c) => c.chatId === selectedChatId) || chats[0],
@@ -377,11 +395,53 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
     } else {
       setComposerText('');
       if (selectedChat.workMode === 'parallel') {
-        setActionNotice('נשלח כראמי — סומן אצל נועה (seenByNoa) למניעת התנגשות.');
+        setActionNotice(
+          res.deliveredToBridge
+            ? 'נשלח ל-WhatsApp החי דרך הגשר המקומי וסומן אצל נועה (seenByNoa).'
+            : 'נשלח והועבר לתור השליחה של השרת המקומי — סומן אצל נועה (seenByNoa).'
+        );
+      } else if (res.deliveredToBridge) {
+        setActionNotice('ההודעה הידנית נשלחה ישירות אל ה-WhatsApp החי דרך השרת המקומי.');
       }
       setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
     }
     setIsSending(false);
+  };
+
+  const handleConnectBridgeClick = async () => {
+    const clean = bridgeInputUrl.trim().replace(/\/$/, '') || 'http://localhost:3001';
+    onChangeLocalBridgeUrl(clean);
+    setIsBridgeSyncing(true);
+    const res = await onSyncLocalBridge(clean);
+    setIsBridgeSyncing(false);
+    if (res.ok) {
+      setActionNotice(
+        `חובר לשרת המקומי (${clean}) — ${
+          res.whatsappReady ? 'WhatsApp Web מוכן ופעיל' : 'השרת זמין (ממתין לסריקת QR)'
+        }, סונכרנו ${res.count} הודעות.`
+      );
+    } else {
+      setActionNotice(
+        `השרת המקומי בכתובת ${clean} לא ענה כרגע — הממשק ממשיך לסנכרן דרך Firebase/ענן ללא שגיאות.`
+      );
+    }
+  };
+
+  const handleToggleGlobalReply = async () => {
+    if (!operator.canEditCloud || isTogglingAutoReply) return;
+    setIsTogglingAutoReply(true);
+    const nextState = !noaAutoReplyEnabled;
+    const res = await onToggleGlobalNoaAutoReply(nextState);
+    setIsTogglingAutoReply(false);
+    if (!res.ok && res.error) {
+      setActionNotice(res.error);
+    } else {
+      setActionNotice(
+        nextState
+          ? 'מענה אוטומטי של נועה הופעל וסונכרן ב-Hot Reload לכל השיחות הפרטיות (הראל וקבוצות נשארים חסומים).'
+          : 'מענה אוטומטי של נועה הושהה גלובלית — כל ההודעות ממשיכות להיקלט לקנבס ללא תגובה אוטומטית.'
+      );
+    }
   };
 
   const buildLocalFallbackReply = (chat: FirebaseChatRecord, text: string) => {
@@ -452,9 +512,52 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
           : 'WhatsApp נכנס',
     });
 
+    if (!noaAutoReplyEnabled && targetChat.chatType === 'private' && !targetChat.blocked) {
+      await onSendMessage({
+        chatId: targetChat.chatId,
+        text: 'מענה אוטומטי גלובלי של נועה מושהה כרגע — ההודעה הוצגה לראמי ללא שליחת תגובת בוט.',
+        role: 'system',
+        senderName: 'בקר runNoaUnifiedBrain',
+        source: 'צפייה בלבד',
+        blocked: true,
+        blockReason: 'GLOBAL_AUTO_REPLY_PAUSED',
+      });
+      return;
+    }
+
     const personaMatch = SIMULATOR_PERSONAS.find((p) =>
       targetChat.phone.includes(p.phone.slice(-9))
     );
+
+    if (syncStatus.apiAvailable === false) {
+      if (
+        targetChat.workMode === 'auto' &&
+        targetChat.chatType === 'private' &&
+        !targetChat.blocked
+      ) {
+        const fb = buildLocalFallbackReply(targetChat, text);
+        await onSendMessage({
+          chatId: targetChat.chatId,
+          text: fb.reply,
+          role: 'noa',
+          senderName: 'נועה AI',
+          source: 'נועה AI',
+          productCard: fb.productCard,
+          trace: {
+            detectedTier: targetChat.tier,
+            activeStage: 'LOCAL_LOGIC',
+            recommendedTruck: fb.recommendedTruck,
+            toolsTriggered: fb.toolsTriggered,
+            guardrailsChecked: [
+              { rule: 'חסימת הראל וקבוצות', passed: true, detail: 'עבר בדיקת הגנה מקומית' },
+            ],
+            latencyMs: 38,
+            modelUsed: 'local-logic-fallback',
+          },
+        });
+      }
+      return;
+    }
 
     try {
       const chatMsgs = messagesByChat[targetChat.chatId] || [];
@@ -485,6 +588,10 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
         }),
       });
 
+      const ct = res.headers.get('content-type') || '';
+      if (res.status === 404 || !ct.includes('application/json')) {
+        throw new Error('api_unavailable');
+      }
       const data = await res.json();
       if (res.ok) {
         if (data.blocked) {
@@ -625,59 +732,141 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Top Sync, Live Simulator & Notification Controls */}
-      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <span className="font-semibold text-slate-900">WhatsApp Canvas & Live Simulator</span>
-          <span className="text-slate-300" aria-hidden="true">|</span>
-          <span
-            className={`inline-flex items-center gap-1.5 font-medium ${
-              syncStatus.mode === 'connected_rtdb'
-                ? 'text-emerald-700'
-                : syncStatus.sseConnected
-                ? 'text-blue-700'
-                : 'text-amber-700'
-            }`}
-          >
-            <Radio className="w-3.5 h-3.5" />
-            <span>
-              {syncStatus.mode === 'connected_rtdb'
-                ? 'Firebase RTDB מסונכרן חי'
-                : syncStatus.sseConnected
-                ? 'Real-time SSE + גיבוי RTDB פעיל'
-                : 'מצב מטמון מקומי'}
+      {/* Top Sync, Live Simulator, Local Bridge & Global Auto-Reply Controls */}
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <span className="font-semibold text-slate-900">WhatsApp Canvas & Live Bridge</span>
+            <span className="text-slate-300" aria-hidden="true">|</span>
+            <span
+              className={`inline-flex items-center gap-1.5 font-medium ${
+                syncStatus.wsConnected || syncStatus.mode === 'connected_rtdb'
+                  ? 'text-emerald-700'
+                  : syncStatus.sseConnected || syncStatus.localBridgeConnected
+                  ? 'text-blue-700'
+                  : 'text-amber-700'
+              }`}
+            >
+              <Radio className="w-3.5 h-3.5" />
+              <span>
+                {syncStatus.transportLabel ||
+                  (syncStatus.wsConnected
+                    ? 'WebSocket חי (דו-כיווני)'
+                    : syncStatus.mode === 'connected_rtdb'
+                    ? 'Firebase RTDB מסונכרן חי'
+                    : syncStatus.sseConnected
+                    ? 'Real-time SSE + גיבוי RTDB פעיל'
+                    : 'מצב גשר מקומי / מטמון (ללא 404)')}
+              </span>
             </span>
-          </span>
-          <span className="text-slate-300 hidden sm:inline" aria-hidden="true">·</span>
-          <span className="text-slate-500 tabular-nums hidden sm:inline">
-            מוח <span className="font-mono">runNoaUnifiedBrain</span> · Hot Reload #{syncStatus.hotReloadRevision}
-          </span>
+            <span className="text-slate-300 hidden sm:inline" aria-hidden="true">·</span>
+            <span
+              className={`text-[11px] font-medium ${
+                syncStatus.localBridgeConnected ? 'text-emerald-700' : 'text-slate-500'
+              }`}
+            >
+              {syncStatus.localBridgeConnected
+                ? syncStatus.localWhatsappReady
+                  ? 'גשר מקומי: WhatsApp מחובר'
+                  : 'גשר מקומי: זמין (ממתין ל-WA)'
+                : 'גשר מקומי: המתנה לחיבור'}
+            </span>
+            <span className="text-slate-300 hidden md:inline" aria-hidden="true">·</span>
+            <span className="text-slate-500 tabular-nums hidden md:inline">
+              Hot Reload #{syncStatus.hotReloadRevision}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleToggleGlobalReply}
+              disabled={!operator.canEditCloud || isTogglingAutoReply}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                noaAutoReplyEnabled
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                  : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+              }`}
+            >
+              <Bot className="w-3.5 h-3.5" />
+              <span>{noaAutoReplyEnabled ? 'מענה נועה: פעיל' : 'מענה נועה: מושהה'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowBridgePanel((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                showBridgePanel
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <Radio className="w-3.5 h-3.5" />
+              <span>גשר שרת מקומי וזרימה חיה</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSimulateBackgroundArrival}
+              disabled={isSending}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <BellRing className="w-3.5 h-3.5" />
+              <span>סמלץ הגעה בשיחה אחרת</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleSound}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                soundEnabled
+                  ? 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                  : 'bg-amber-50 text-amber-800 border-amber-200'
+              }`}
+            >
+              {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-blue-600" /> : <VolumeX className="w-3.5 h-3.5" />}
+              <span>{soundEnabled ? 'התראות שמע פעילות' : 'התראות מושתקות'}</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={handleSimulateBackgroundArrival}
-            disabled={isSending}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-          >
-            <BellRing className="w-3.5 h-3.5" />
-            <span>סמלץ הגעה בשיחה אחרת</span>
-          </button>
+        {showBridgePanel && (
+          <div className="pt-3 border-t border-slate-100 grid grid-cols-1 lg:grid-cols-12 gap-3 items-center text-xs">
+            <div className="lg:col-span-5 flex flex-wrap items-center gap-2">
+              <label className="text-slate-600 font-medium whitespace-nowrap">כתובת שרת מקומי:</label>
+              <input
+                type="text"
+                dir="ltr"
+                value={bridgeInputUrl}
+                onChange={(e) => setBridgeInputUrl(e.target.value)}
+                placeholder="http://localhost:3001"
+                className="flex-1 min-w-[180px] px-3 py-1.5 font-mono text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500"
+              />
+              <button
+                type="button"
+                onClick={handleConnectBridgeClick}
+                disabled={isBridgeSyncing}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                {isBridgeSyncing ? 'מתחבר...' : 'חבר וסנכרן עכשיו'}
+              </button>
+            </div>
 
-          <button
-            type="button"
-            onClick={onToggleSound}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              soundEnabled
-                ? 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
-                : 'bg-amber-50 text-amber-800 border-amber-200'
-            }`}
-          >
-            {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-blue-600" /> : <VolumeX className="w-3.5 h-3.5" />}
-            <span>{soundEnabled ? 'התראות שמע פעילות' : 'התראות מושתקות'}</span>
-          </button>
-        </div>
+            <div className="lg:col-span-7 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700">
+              <span className="font-semibold text-slate-900">
+                1. noa_server_v2.mjs (WhatsApp חי)
+              </span>
+              <span className="text-slate-400">←</span>
+              <span className="font-semibold text-blue-700">
+                2. WebSocket + SSE + Firebase RTDB (ללא 404)
+              </span>
+              <span className="text-slate-400">←</span>
+              <span className="font-semibold text-emerald-700">
+                3. Canvas צפייה / השתלטות / Hot Reload #{syncStatus.hotReloadRevision}
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Real-time Incoming Arrival Toast */}

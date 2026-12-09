@@ -1,11 +1,13 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import * as esbuild from 'esbuild';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+import { WebSocketServer, WebSocket } from 'ws';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -169,6 +171,7 @@ import type {
   FirebaseChatRecord,
   FirebaseMessageRecord,
   FirebaseSyncStatus,
+  OutboxDispatchItem,
   RealtimeAlertItem,
   ServerToolDef,
 } from './src/types/studio';
@@ -212,6 +215,7 @@ interface ServerRealtimeState {
   chats: FirebaseChatRecord[];
   messages: Record<string, FirebaseMessageRecord[]>;
   alerts: RealtimeAlertItem[];
+  outbox: OutboxDispatchItem[];
   cloudConfig: CloudConfigPayload;
   versions: CloudConfigVersion[];
   hotReloadRevision: number;
@@ -230,6 +234,7 @@ function buildInitialRealtimeState(rtdbUrl: string): ServerRealtimeState {
     behaviorRules: INITIAL_BEHAVIOR_RULES,
     systemPrompt: DEFAULT_PROMPT_V71,
     hotReloadEnabled: true,
+    noaAutoReplyEnabled: true,
     defaultParallelRule: 'silent_when_rami_writes',
   };
 
@@ -237,11 +242,13 @@ function buildInitialRealtimeState(rtdbUrl: string): ServerRealtimeState {
     chats: JSON.parse(JSON.stringify(INITIAL_FIREBASE_CHATS)),
     messages: JSON.parse(JSON.stringify(INITIAL_FIREBASE_MESSAGES)),
     alerts: JSON.parse(JSON.stringify(INITIAL_ALERTS)),
+    outbox: [],
     cloudConfig: {
       tools: JSON.parse(JSON.stringify(INITIAL_TOOLS)),
       behaviorRules: JSON.parse(JSON.stringify(INITIAL_BEHAVIOR_RULES)),
       systemPrompt: DEFAULT_PROMPT_V71,
       hotReloadEnabled: true,
+      noaAutoReplyEnabled: true,
       defaultParallelRule: 'silent_when_rami_writes',
     },
     versions: [initialVersion],
@@ -264,6 +271,7 @@ function loadRealtimeState(rtdbUrl: string): ServerRealtimeState {
       return {
         ...base,
         ...parsed,
+        outbox: Array.isArray(parsed.outbox) ? parsed.outbox.slice(-80) : [],
         cloudConfig: parsed.cloudConfig ? { ...base.cloudConfig, ...parsed.cloudConfig } : base.cloudConfig,
         firebaseSyncStatus: {
           ...base.firebaseSyncStatus,
@@ -331,10 +339,23 @@ async function syncPathToFirebaseRtdb(
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
 
   const bootEnv = getMergedServerEnv();
   const rtState = loadRealtimeState(bootEnv.FIREBASE_RTDB_URL || '');
   const sseClients = new Set<express.Response>();
+  const wsUiClients = new Set<WebSocket>();
+  const wsBridgeClients = new Map<WebSocket, { whatsappReady: boolean; bridgePort?: number; connectedAt: number }>();
+
+  const getBridgeSummary = () => {
+    const bridgeValues = Array.from(wsBridgeClients.values());
+    return {
+      wsConnected: wsUiClients.size > 0,
+      localBridgeConnected: bridgeValues.length > 0,
+      localWhatsappReady: bridgeValues.some((b) => b.whatsappReady),
+    };
+  };
 
   const broadcastSse = (event: string, data: unknown) => {
     const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -345,21 +366,55 @@ async function startServer() {
         sseClients.delete(client);
       }
     }
+    const wsFrame = JSON.stringify({ event, data });
+    for (const wsClient of wsUiClients) {
+      try {
+        if (wsClient.readyState === WebSocket.OPEN) {
+          wsClient.send(wsFrame);
+        }
+      } catch {
+        wsUiClients.delete(wsClient);
+      }
+    }
+  };
+
+  const pushBridgeCommand = (event: string, data: unknown) => {
+    const frame = JSON.stringify({ event, data });
+    let pushed = 0;
+    for (const wsClient of wsBridgeClients.keys()) {
+      try {
+        if (wsClient.readyState === WebSocket.OPEN) {
+          wsClient.send(frame);
+          pushed += 1;
+        }
+      } catch {
+        wsBridgeClients.delete(wsClient);
+      }
+    }
+    return pushed;
   };
 
   const syncFirebaseAndPersist = async (subPath: string, payload: unknown) => {
     persistRealtimeState(rtState);
     const currentEnv = getMergedServerEnv();
     const res = await syncPathToFirebaseRtdb(currentEnv.FIREBASE_RTDB_URL || '', subPath, payload);
+    const bridgeSummary = getBridgeSummary();
     rtState.firebaseSyncStatus = {
       mode: res.ok ? 'connected_rtdb' : 'local_server_fallback',
       rtdbUrl: currentEnv.FIREBASE_RTDB_URL || '',
       lastSyncedAt: formatNowILTime(),
       detail: res.detail,
       hotReloadRevision: rtState.hotReloadRevision,
+      localBridgeConnected: bridgeSummary.localBridgeConnected,
+      localWhatsappReady: bridgeSummary.localWhatsappReady,
+      apiAvailable: true,
     };
     persistRealtimeState(rtState);
-    broadcastSse('sync_status', rtState.firebaseSyncStatus);
+    broadcastSse('sync_status', {
+      ...rtState.firebaseSyncStatus,
+      sseConnected: sseClients.size > 0,
+      ...bridgeSummary,
+    });
     return rtState.firebaseSyncStatus;
   };
 
@@ -373,6 +428,32 @@ async function startServer() {
     persistRealtimeState(rtState);
     broadcastSse('alert_added', item);
     return item;
+  };
+
+  const buildHotReloadPayload = () => {
+    const takeoverChats = rtState.chats
+      .filter((c) => c.workMode === 'takeover' || c.workMode === 'readonly')
+      .map((c) => ({ chatId: c.chatId, workMode: c.workMode }));
+    const chatModes = rtState.chats.map((c) => {
+      const msgs = rtState.messages[c.chatId] || [];
+      const lastRami = [...msgs].reverse().find((m) => m.meta.role === 'rami');
+      const lastCustomer = [...msgs].reverse().find((m) => m.meta.role === 'customer');
+      return {
+        chatId: c.chatId,
+        workMode: c.workMode,
+        parallelRule: c.parallelRule,
+        lastRamiTs: lastRami?.meta.ts || 0,
+        lastCustomerTs: lastCustomer?.meta.ts || 0,
+      };
+    });
+    return {
+      ok: true,
+      revision: rtState.hotReloadRevision,
+      cloudConfig: rtState.cloudConfig,
+      takeoverChats,
+      chatModes,
+      pendingOutbox: rtState.outbox.filter((o) => o.status === 'pending'),
+    };
   };
 
   // 0. Sanitized Server .env Snapshot (never sends raw secret keys to browser)
@@ -1125,7 +1206,21 @@ async function startServer() {
     }
   });
 
-  // 4. Firebase Real-time Stream (SSE) & State Snapshot
+  // 4. Real-time Health Probe (anti-404 check), SSE Stream & State Snapshot
+  app.get('/api/realtime/health', (_req, res) => {
+    const bridgeSummary = getBridgeSummary();
+    return res.json({
+      ok: true,
+      wsPath: '/ws/realtime',
+      ssePath: '/api/realtime/stream',
+      sseClients: sseClients.size,
+      wsUiClients: wsUiClients.size,
+      bridgeClients: wsBridgeClients.size,
+      ...bridgeSummary,
+      hotReloadRevision: rtState.hotReloadRevision,
+    });
+  });
+
   app.get('/api/realtime/stream', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
@@ -1133,10 +1228,16 @@ async function startServer() {
     res.flushHeaders?.();
 
     sseClients.add(res);
+    const bridgeSummary = getBridgeSummary();
     res.write(
       `event: state_sync\ndata: ${JSON.stringify({
         ...rtState,
-        firebaseSyncStatus: { ...rtState.firebaseSyncStatus, sseConnected: true },
+        firebaseSyncStatus: {
+          ...rtState.firebaseSyncStatus,
+          sseConnected: true,
+          ...bridgeSummary,
+          apiAvailable: true,
+        },
       })}\n\n`
     );
 
@@ -1159,9 +1260,15 @@ async function startServer() {
     if (actorPhone && !isAdminViewerAuthorized(actorPhone)) {
       return res.status(403).json({ error: 'RBAC_FORBIDDEN', message: 'גישה חסומה — מורשה לראמי והראל בלבד' });
     }
+    const bridgeSummary = getBridgeSummary();
     return res.json({
       ...rtState,
-      firebaseSyncStatus: { ...rtState.firebaseSyncStatus, sseConnected: sseClients.size > 0 },
+      firebaseSyncStatus: {
+        ...rtState.firebaseSyncStatus,
+        sseConnected: sseClients.size > 0,
+        ...bridgeSummary,
+        apiAvailable: true,
+      },
     });
   });
 
@@ -1209,6 +1316,11 @@ async function startServer() {
     }
 
     broadcastSse('chat_updated', { chat: updatedChat, messages: rtState.messages[chatId] || [] });
+    pushBridgeCommand('chat_mode_updated', {
+      chatId,
+      workMode: updatedChat.workMode,
+      parallelRule: updatedChat.parallelRule,
+    });
     await syncFirebaseAndPersist(`chats/${chatId.replace(/[.#$\[\]]/g, '_')}`, updatedChat);
     return res.json({ ok: true, chat: updatedChat });
   });
@@ -1327,10 +1439,67 @@ async function startServer() {
     }
 
     const safeChatKey = chatId.replace(/[.#$\[\]]/g, '_');
+
+    // Outbox queue for delivering Rami manual messages out to local noa_server_v2.mjs (WS + RTDB + HTTP fallback)
+    let outboxItem: OutboxDispatchItem | null = null;
+    if (role === 'rami') {
+      const isHarel = chat.blocked || chat.phone.includes('505227724');
+      outboxItem = {
+        id: `out-${nowTs}-${Math.random().toString(36).slice(2, 6)}`,
+        chatId,
+        text: newMessage.text,
+        senderName: newMessage.meta.sender,
+        role: 'rami',
+        status: isHarel ? 'failed' : 'pending',
+        createdAt: nowTs,
+        ...(isHarel ? { error: 'HAREL_HARD_BLOCK' } : {}),
+      };
+      if (!isHarel) {
+        rtState.outbox = [...rtState.outbox, outboxItem].slice(-80);
+        const wsPushed = pushBridgeCommand('outbox:send', {
+          ...outboxItem,
+          localMsgId: msgId,
+        });
+        if (wsPushed === 0) {
+          const envCfg = getMergedServerEnv();
+          const bridgeTarget = (process.env.NOA_V2_BRIDGE_URL || '').replace(/\/$/, '');
+          if (bridgeTarget && bridgeTarget !== `http://localhost:${PORT}`) {
+            fetch(`${bridgeTarget}/api/send-manual`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chatId,
+                text: newMessage.text,
+                senderName: newMessage.meta.sender,
+                outboxId: outboxItem.id,
+              }),
+              signal: AbortSignal.timeout(3000),
+            })
+              .then(async (r) => {
+                if (r.ok && outboxItem) {
+                  outboxItem.status = 'dispatched';
+                  outboxItem.dispatchedAt = Date.now();
+                  persistRealtimeState(rtState);
+                }
+              })
+              .catch(() => {});
+          }
+          void envCfg;
+        }
+        await syncFirebaseAndPersist(`outbox/${outboxItem.id}`, outboxItem);
+      }
+    }
+
     await syncFirebaseAndPersist(`messages/${safeChatKey}/${msgId}`, newMessage);
     await syncFirebaseAndPersist(`chats/${safeChatKey}`, updatedChat);
 
-    return res.json({ ok: true, message: newMessage, chat: updatedChat });
+    return res.json({
+      ok: true,
+      message: newMessage,
+      chat: updatedChat,
+      outbox: outboxItem,
+      bridgePushActive: wsBridgeClients.size > 0,
+    });
   });
 
   // 6. Cloud Config Save, Version Snapshot, Hot Reload & 1-Click Rollback
@@ -1340,6 +1509,7 @@ async function startServer() {
       behaviorRules,
       systemPrompt,
       hotReloadEnabled = true,
+      noaAutoReplyEnabled,
       defaultParallelRule = 'silent_when_rami_writes',
       diffSummary = 'עדכון ענן מ-Canvas Studio',
       operatorPhone,
@@ -1358,6 +1528,10 @@ async function startServer() {
       ? behaviorRules
       : rtState.cloudConfig.behaviorRules;
     const nextPrompt: string = typeof systemPrompt === 'string' && systemPrompt.trim() ? systemPrompt : rtState.cloudConfig.systemPrompt;
+    const nextAutoReply =
+      typeof noaAutoReplyEnabled === 'boolean'
+        ? noaAutoReplyEnabled
+        : rtState.cloudConfig.noaAutoReplyEnabled ?? true;
 
     const nextNum = (rtState.versions[0]?.versionNumber || rtState.versions.length) + 1;
     const version: CloudConfigVersion = {
@@ -1371,6 +1545,7 @@ async function startServer() {
       behaviorRules: JSON.parse(JSON.stringify(nextRules)),
       systemPrompt: nextPrompt,
       hotReloadEnabled: Boolean(hotReloadEnabled),
+      noaAutoReplyEnabled: nextAutoReply,
       defaultParallelRule,
     };
 
@@ -1379,6 +1554,7 @@ async function startServer() {
       behaviorRules: version.behaviorRules,
       systemPrompt: version.systemPrompt,
       hotReloadEnabled: version.hotReloadEnabled,
+      noaAutoReplyEnabled: nextAutoReply,
       defaultParallelRule: version.defaultParallelRule,
     };
     rtState.versions = [version, ...rtState.versions].slice(0, 25);
@@ -1403,6 +1579,7 @@ async function startServer() {
       hotReloadRevision: rtState.hotReloadRevision,
       syncStatus,
     });
+    pushBridgeCommand('hot_reload_sync', buildHotReloadPayload());
 
     return res.json({
       ok: true,
@@ -1439,6 +1616,7 @@ async function startServer() {
       behaviorRules: JSON.parse(JSON.stringify(target.behaviorRules)),
       systemPrompt: target.systemPrompt,
       hotReloadEnabled: target.hotReloadEnabled,
+      noaAutoReplyEnabled: target.noaAutoReplyEnabled ?? true,
       defaultParallelRule: target.defaultParallelRule,
     };
 
@@ -1447,6 +1625,7 @@ async function startServer() {
       behaviorRules: rollbackEntry.behaviorRules,
       systemPrompt: rollbackEntry.systemPrompt,
       hotReloadEnabled: rollbackEntry.hotReloadEnabled,
+      noaAutoReplyEnabled: rollbackEntry.noaAutoReplyEnabled,
       defaultParallelRule: rollbackEntry.defaultParallelRule,
     };
     rtState.versions = [rollbackEntry, ...rtState.versions].slice(0, 25);
@@ -1471,6 +1650,7 @@ async function startServer() {
       hotReloadRevision: rtState.hotReloadRevision,
       syncStatus,
     });
+    pushBridgeCommand('hot_reload_sync', buildHotReloadPayload());
 
     return res.json({
       ok: true,
@@ -1481,8 +1661,8 @@ async function startServer() {
     });
   });
 
-  // 6b. Live WhatsApp Bridge Sync from noa_server_v2.mjs -> Canvas SSE + Firebase RTDB
-  app.post('/api/whatsapp-bridge/sync', async (req, res) => {
+  // 6b. Live WhatsApp Bridge Sync (HTTP + WebSocket shared helpers)
+  const applyBridgeSyncPayload = async (body: Record<string, unknown>) => {
     const {
       chatId,
       phone,
@@ -1501,17 +1681,20 @@ async function startServer() {
       tier,
       comaxNumber,
       activeSite,
-    } = req.body || {};
+    } = body || {};
 
     if (!chatId || !text || typeof text !== 'string') {
-      return res.status(400).json({ ok: false, error: 'MISSING_CHAT_OR_TEXT' });
+      return { status: 400, payload: { ok: false, error: 'MISSING_CHAT_OR_TEXT' } };
     }
 
     const cleanChatId = String(chatId);
-    const cleanPhone = normalizeDigits(phone || cleanChatId.replace(/@.*/, ''));
-    const inferredChatType = chatType || (cleanChatId.includes('@g.us') ? 'dispatch_group' : 'private');
+    const cleanPhone = normalizeDigits(String(phone || cleanChatId.replace(/@.*/, '')));
+    const inferredChatType =
+      (chatType as FirebaseChatRecord['chatType']) ||
+      (cleanChatId.includes('@g.us') ? 'dispatch_group' : 'private');
     const nowTs = Date.now();
     const nowLabel = formatNowILTime();
+    const cleanRole = (role as FirebaseMessageRecord['meta']['role']) || 'customer';
     const msgId = waMessageId
       ? `wa-${String(waMessageId).replace(/[^a-zA-Z0-9_-]/g, '').slice(-20)}-${nowTs.toString(36)}`
       : `msg-${nowTs}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1523,25 +1706,27 @@ async function startServer() {
         chatId: cleanChatId,
         phone: cleanPhone || cleanChatId,
         name:
-          senderName && role === 'customer'
-            ? senderName
+          senderName && cleanRole === 'customer'
+            ? String(senderName)
             : inferredChatType === 'dispatch_group'
             ? 'קבוצת סידור ח. סבן'
             : cleanPhone || cleanChatId,
         tier: isHarel
           ? 'HAREL_BLOCKED'
-          : tier || (inferredChatType === 'dispatch_group' ? 'DISPATCH_GROUP' : 'NEW'),
-        ...(comaxNumber ? { comaxNumber } : {}),
-        ...(activeSite ? { activeSite } : {}),
+          : String(tier || (inferredChatType === 'dispatch_group' ? 'DISPATCH_GROUP' : 'NEW')),
+        ...(comaxNumber ? { comaxNumber: String(comaxNumber) } : {}),
+        ...(activeSite ? { activeSite: String(activeSite) } : {}),
         chatType: inferredChatType,
-        unreadCount: role === 'customer' ? 1 : 0,
+        unreadCount: cleanRole === 'customer' ? 1 : 0,
         workMode: isHarel ? 'takeover' : inferredChatType === 'dispatch_group' ? 'readonly' : 'auto',
         parallelRule: rtState.cloudConfig.defaultParallelRule || 'silent_when_rami_writes',
         lastMessageText: text.trim(),
         lastMessageAt: nowLabel,
         lastMessageTs: nowTs,
         lastMessageSource:
-          source || (role === 'noa' ? 'נועה AI' : role === 'rami' ? 'ראמי ידני' : 'WhatsApp חי'),
+          String(
+            source || (cleanRole === 'noa' ? 'נועה AI' : cleanRole === 'rami' ? 'ראמי ידני' : 'WhatsApp חי')
+          ),
         blocked: Boolean(isHarel || blocked),
       };
       rtState.chats = [newChat, ...rtState.chats];
@@ -1549,19 +1734,20 @@ async function startServer() {
     }
 
     const chat = rtState.chats[idx];
-    const computedSource =
+    const computedSource = String(
       source ||
-      (role === 'rami'
-        ? chat.chatType === 'dispatch_group'
-          ? 'ראמי לקבוצת סידור'
-          : 'ראמי ידני'
-        : role === 'noa'
-        ? 'נועה AI'
-        : role === 'system'
-        ? 'מערכת הגנה'
-        : chat.chatType === 'dispatch_group'
-        ? 'קבוצת סידור'
-        : 'WhatsApp נכנס');
+        (cleanRole === 'rami'
+          ? chat.chatType === 'dispatch_group'
+            ? 'ראמי לקבוצת סידור'
+            : 'ראמי ידני'
+          : cleanRole === 'noa'
+          ? 'נועה AI'
+          : cleanRole === 'system'
+          ? 'מערכת הגנה'
+          : chat.chatType === 'dispatch_group'
+          ? 'קבוצת סידור'
+          : 'WhatsApp נכנס')
+    );
 
     const existingList = rtState.messages[cleanChatId] || [];
     const existingByWa = waMessageId
@@ -1569,7 +1755,7 @@ async function startServer() {
       : undefined;
 
     if (existingByWa) {
-      return res.json({ ok: true, deduplicated: true, message: existingByWa, chat });
+      return { status: 200, payload: { ok: true, deduplicated: true, message: existingByWa, chat } };
     }
 
     const newMessage: FirebaseMessageRecord = {
@@ -1577,51 +1763,60 @@ async function startServer() {
       chatId: cleanChatId,
       text: text.trim(),
       meta: {
-        sender:
+        sender: String(
           senderName ||
-          (role === 'rami' ? 'ראמי מסארווה' : role === 'noa' ? 'נועה AI' : role === 'system' ? 'מערכת' : chat.name),
-        role,
+            (cleanRole === 'rami'
+              ? 'ראמי מסארווה'
+              : cleanRole === 'noa'
+              ? 'נועה AI'
+              : cleanRole === 'system'
+              ? 'מערכת'
+              : chat.name)
+        ),
+        role: cleanRole,
         timestamp: nowLabel,
         ts: nowTs,
-        readStatus: readStatus || (role === 'customer' ? 'delivered' : 'sent'),
-        acked: typeof acked === 'boolean' ? acked : role !== 'customer',
+        readStatus:
+          (readStatus as FirebaseMessageRecord['meta']['readStatus']) ||
+          (cleanRole === 'customer' ? 'delivered' : 'sent'),
+        acked: typeof acked === 'boolean' ? acked : cleanRole !== 'customer',
         source: computedSource,
         chatType: chat.chatType,
-        seenByNoa: role === 'rami' && chat.workMode === 'parallel',
+        seenByNoa: cleanRole === 'rami' && chat.workMode === 'parallel',
         blocked: Boolean(blocked),
-        ...(blockReason ? { blockReason } : {}),
-        ...(waMessageId ? { waMessageId } : {}),
+        ...(blockReason ? { blockReason: String(blockReason) } : {}),
+        ...(waMessageId ? { waMessageId: String(waMessageId) } : {}),
       },
-      ...(productCard ? { productCard } : {}),
-      ...(trace ? { trace } : {}),
+      ...(productCard ? { productCard: productCard as FirebaseMessageRecord['productCard'] } : {}),
+      ...(trace ? { trace: trace as FirebaseMessageRecord['trace'] } : {}),
     };
 
     rtState.messages[cleanChatId] = [...existingList, newMessage];
 
     const updatedChat: FirebaseChatRecord = {
       ...chat,
-      ...(tier && chat.tier === 'NEW' ? { tier } : {}),
-      ...(comaxNumber && !chat.comaxNumber ? { comaxNumber } : {}),
-      ...(activeSite && !chat.activeSite ? { activeSite } : {}),
+      ...(tier && chat.tier === 'NEW' ? { tier: String(tier) } : {}),
+      ...(comaxNumber && !chat.comaxNumber ? { comaxNumber: String(comaxNumber) } : {}),
+      ...(activeSite && !chat.activeSite ? { activeSite: String(activeSite) } : {}),
       lastMessageText: newMessage.text,
       lastMessageAt: nowLabel,
       lastMessageTs: nowTs,
       lastMessageSource: computedSource,
-      unreadCount: role === 'customer' ? (chat.unreadCount || 0) + 1 : 0,
+      unreadCount: cleanRole === 'customer' ? (chat.unreadCount || 0) + 1 : 0,
     };
     rtState.chats[idx] = updatedChat;
     rtState.chats.sort((a, b) => b.lastMessageTs - a.lastMessageTs);
 
     broadcastSse('message_added', { chatId: cleanChatId, message: newMessage, chat: updatedChat });
 
-    if (role === 'customer' && (updatedChat.blocked || cleanPhone.includes('505227724'))) {
+    if (cleanRole === 'customer' && (updatedChat.blocked || cleanPhone.includes('505227724'))) {
       pushAlert({
         level: 'critical',
         title: `WhatsApp חי: הודעה מהראל (נחסמה תגובה)`,
         detail: newMessage.text.slice(0, 90),
         chatId: cleanChatId,
       });
-    } else if (role === 'customer') {
+    } else if (cleanRole === 'customer') {
       pushAlert({
         level: 'info',
         title: `WhatsApp חי מ-${updatedChat.name}`,
@@ -1634,61 +1829,70 @@ async function startServer() {
     await syncFirebaseAndPersist(`messages/${safeChatKey}/${msgId}`, newMessage);
     await syncFirebaseAndPersist(`chats/${safeChatKey}`, updatedChat);
 
-    return res.json({ ok: true, message: newMessage, chat: updatedChat });
-  });
+    return { status: 200, payload: { ok: true, message: newMessage, chat: updatedChat } };
+  };
 
-  app.post('/api/whatsapp-bridge/ack', async (req, res) => {
-    const { chatId, waMessageId, messageId, readStatus } = req.body || {};
+  const applyBridgeAckPayload = (body: Record<string, unknown>) => {
+    const { chatId, waMessageId, messageId, readStatus } = body || {};
     if (!chatId || (!waMessageId && !messageId) || !readStatus) {
-      return res.status(400).json({ ok: false, error: 'MISSING_ACK_PARAMS' });
+      return { status: 400, payload: { ok: false, error: 'MISSING_ACK_PARAMS' } };
     }
     const cleanChatId = String(chatId);
     const list = rtState.messages[cleanChatId];
     if (!Array.isArray(list)) {
-      return res.status(404).json({ ok: false, error: 'CHAT_NOT_FOUND' });
+      return { status: 404, payload: { ok: false, error: 'CHAT_NOT_FOUND' } };
     }
     const target = list.find(
       (m) => (waMessageId && m.meta.waMessageId === waMessageId) || (messageId && m.id === messageId)
     );
     if (!target) {
-      return res.status(404).json({ ok: false, error: 'MESSAGE_NOT_FOUND' });
+      return { status: 404, payload: { ok: false, error: 'MESSAGE_NOT_FOUND' } };
     }
 
-    target.meta.readStatus = readStatus;
-    target.meta.acked = readStatus === 'delivered' || readStatus === 'read';
+    const nextStatus = readStatus as FirebaseMessageRecord['meta']['readStatus'];
+    target.meta.readStatus = nextStatus;
+    target.meta.acked = nextStatus === 'delivered' || nextStatus === 'read';
     persistRealtimeState(rtState);
     broadcastSse('message_status_updated', {
       chatId: cleanChatId,
       messageId: target.id,
-      readStatus,
+      readStatus: nextStatus,
     });
-    return res.json({ ok: true, messageId: target.id, readStatus });
+    return { status: 200, payload: { ok: true, messageId: target.id, readStatus: nextStatus } };
+  };
+
+  const applyOutboxAckPayload = (body: Record<string, unknown>) => {
+    const { outboxId, status = 'dispatched', waMessageId, error } = body || {};
+    if (!outboxId) return { status: 400, payload: { ok: false, error: 'MISSING_OUTBOX_ID' } };
+    const item = rtState.outbox.find((o) => o.id === outboxId);
+    if (item) {
+      item.status = status === 'failed' ? 'failed' : 'dispatched';
+      item.dispatchedAt = Date.now();
+      if (waMessageId) item.waMessageId = String(waMessageId);
+      if (error) item.error = String(error);
+      persistRealtimeState(rtState);
+    }
+    return { status: 200, payload: { ok: true, outbox: item || null } };
+  };
+
+  app.post('/api/whatsapp-bridge/sync', async (req, res) => {
+    const result = await applyBridgeSyncPayload(req.body || {});
+    return res.status(result.status).json(result.payload);
+  });
+
+  app.post('/api/whatsapp-bridge/ack', async (req, res) => {
+    const result = applyBridgeAckPayload(req.body || {});
+    return res.status(result.status).json(result.payload);
+  });
+
+  app.post('/api/whatsapp-bridge/outbox-ack', (req, res) => {
+    const result = applyOutboxAckPayload(req.body || {});
+    return res.status(result.status).json(result.payload);
   });
 
   // 7. Local Server Hot-Reload Pull Endpoint (consumed by noa_server_v2.mjs)
   app.get('/api/hot-reload', (_req, res) => {
-    const takeoverChats = rtState.chats
-      .filter((c) => c.workMode === 'takeover' || c.workMode === 'readonly')
-      .map((c) => ({ chatId: c.chatId, workMode: c.workMode }));
-    const chatModes = rtState.chats.map((c) => {
-      const msgs = rtState.messages[c.chatId] || [];
-      const lastRami = [...msgs].reverse().find((m) => m.meta.role === 'rami');
-      const lastCustomer = [...msgs].reverse().find((m) => m.meta.role === 'customer');
-      return {
-        chatId: c.chatId,
-        workMode: c.workMode,
-        parallelRule: c.parallelRule,
-        lastRamiTs: lastRami?.meta.ts || 0,
-        lastCustomerTs: lastCustomer?.meta.ts || 0,
-      };
-    });
-    return res.json({
-      ok: true,
-      revision: rtState.hotReloadRevision,
-      cloudConfig: rtState.cloudConfig,
-      takeoverChats,
-      chatModes,
-    });
+    return res.json(buildHotReloadPayload());
   });
 
   // 8. Download Full Architectural & Developer Continuation SKILL.md
@@ -1729,6 +1933,114 @@ async function startServer() {
     }
   });
 
+  // Explicit JSON 404 for unknown /api/* paths (prevents SPA HTML 404 surprises)
+  app.use('/api', (_req, res) => {
+    return res.status(404).json({ ok: false, error: 'API_ROUTE_NOT_FOUND' });
+  });
+
+  // WebSocket Server (/ws/realtime) for both UI clients and local noa_server_v2.mjs bridges
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (reqUrl.pathname !== '/ws/realtime') {
+        return;
+      }
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request, reqUrl);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', (ws: WebSocket, _req: http.IncomingMessage, reqUrl: URL) => {
+    const clientRole = reqUrl.searchParams.get('client') || 'ui';
+    if (clientRole === 'bridge') {
+      wsBridgeClients.set(ws, { whatsappReady: false, connectedAt: Date.now() });
+      ws.send(JSON.stringify({ event: 'hot_reload_sync', data: buildHotReloadPayload() }));
+      broadcastSse('sync_status', {
+        ...rtState.firebaseSyncStatus,
+        sseConnected: sseClients.size > 0,
+        ...getBridgeSummary(),
+        apiAvailable: true,
+      });
+
+      ws.on('message', async (raw) => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          const ev = parsed.event;
+          const data = parsed.data || {};
+          if (ev === 'bridge:hello') {
+            wsBridgeClients.set(ws, {
+              whatsappReady: Boolean(data.whatsappReady),
+              bridgePort: Number(data.bridgePort || 3001),
+              connectedAt: Date.now(),
+            });
+            broadcastSse('sync_status', {
+              ...rtState.firebaseSyncStatus,
+              sseConnected: sseClients.size > 0,
+              ...getBridgeSummary(),
+              apiAvailable: true,
+            });
+            // Replay any pending outbox items
+            for (const item of rtState.outbox.filter((o) => o.status === 'pending')) {
+              ws.send(JSON.stringify({ event: 'outbox:send', data: item }));
+            }
+          } else if (ev === 'bridge:sync_message') {
+            await applyBridgeSyncPayload(data);
+          } else if (ev === 'bridge:ack') {
+            applyBridgeAckPayload(data);
+          } else if (ev === 'bridge:outbox_ack') {
+            applyOutboxAckPayload(data);
+          }
+        } catch {
+          // ignore malformed bridge frame
+        }
+      });
+
+      ws.on('close', () => {
+        wsBridgeClients.delete(ws);
+        broadcastSse('sync_status', {
+          ...rtState.firebaseSyncStatus,
+          sseConnected: sseClients.size > 0,
+          ...getBridgeSummary(),
+          apiAvailable: true,
+        });
+      });
+      return;
+    }
+
+    wsUiClients.add(ws);
+    const bridgeSummary = getBridgeSummary();
+    ws.send(
+      JSON.stringify({
+        event: 'state_sync',
+        data: {
+          ...rtState,
+          firebaseSyncStatus: {
+            ...rtState.firebaseSyncStatus,
+            sseConnected: sseClients.size > 0,
+            ...bridgeSummary,
+            apiAvailable: true,
+          },
+        },
+      })
+    );
+
+    ws.on('message', (raw) => {
+      try {
+        const parsed = JSON.parse(String(raw));
+        if (parsed.event === 'ui:ping') {
+          ws.send(JSON.stringify({ event: 'pong', data: { ts: Date.now() } }));
+        }
+      } catch {}
+    });
+
+    ws.on('close', () => {
+      wsUiClients.delete(ws);
+    });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1743,8 +2055,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Noa Studio Architect running on http://localhost:${PORT}`);
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Noa Studio Architect running on http://localhost:${PORT} (HTTP + WebSocket /ws/realtime)`);
   });
 }
 

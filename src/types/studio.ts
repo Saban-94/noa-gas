@@ -63,6 +63,7 @@ export interface CloudConfigPayload {
   behaviorRules: BehaviorRuleDef[];
   systemPrompt: string;
   hotReloadEnabled: boolean;
+  noaAutoReplyEnabled?: boolean;
   defaultParallelRule: ParallelInterventionRule;
 }
 
@@ -77,6 +78,7 @@ export interface CloudConfigVersion {
   behaviorRules: BehaviorRuleDef[];
   systemPrompt: string;
   hotReloadEnabled: boolean;
+  noaAutoReplyEnabled?: boolean;
   defaultParallelRule: ParallelInterventionRule;
 }
 
@@ -142,12 +144,31 @@ export interface RealtimeAlertItem {
   timestamp: string;
 }
 
+export interface OutboxDispatchItem {
+  id: string;
+  chatId: string;
+  text: string;
+  senderName: string;
+  role: 'rami' | 'noa';
+  status: 'pending' | 'dispatched' | 'failed';
+  createdAt: number;
+  dispatchedAt?: number;
+  waMessageId?: string;
+  error?: string;
+}
+
 export interface FirebaseSyncStatus {
   mode: 'connected_rtdb' | 'local_server_fallback' | 'offline_browser_cache';
   rtdbUrl: string;
   lastSyncedAt: string;
   detail: string;
   sseConnected: boolean;
+  wsConnected?: boolean;
+  localBridgeUrl?: string;
+  localBridgeConnected?: boolean;
+  localWhatsappReady?: boolean;
+  apiAvailable?: boolean;
+  transportLabel?: string;
   hotReloadRevision: number;
 }
 

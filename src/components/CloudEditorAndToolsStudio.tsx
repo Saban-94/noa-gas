@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   CloudUpload,
@@ -31,6 +31,7 @@ interface CloudEditorAndToolsStudioProps {
   behaviorRules: BehaviorRuleDef[];
   systemPrompt: string;
   hotReloadEnabled: boolean;
+  noaAutoReplyEnabled: boolean;
   defaultParallelRule: ParallelInterventionRule;
   versions: CloudConfigVersion[];
   syncStatus: FirebaseSyncStatus;
@@ -38,6 +39,7 @@ interface CloudEditorAndToolsStudioProps {
   onChangeBehaviorRules: (rules: BehaviorRuleDef[]) => void;
   onChangeSystemPrompt: (prompt: string) => void;
   onChangeHotReload: (enabled: boolean) => void;
+  onChangeNoaAutoReply: (enabled: boolean) => void;
   onChangeDefaultParallelRule: (rule: ParallelInterventionRule) => void;
   onSaveToCloud: (diffSummary: string) => Promise<{ ok: boolean; error?: string; hotReloadRevision?: number }>;
   onRollbackVersion: (versionId: string) => Promise<{ ok: boolean; error?: string }>;
@@ -71,6 +73,7 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
   behaviorRules,
   systemPrompt,
   hotReloadEnabled,
+  noaAutoReplyEnabled,
   defaultParallelRule,
   versions,
   syncStatus,
@@ -78,6 +81,7 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
   onChangeBehaviorRules,
   onChangeSystemPrompt,
   onChangeHotReload,
+  onChangeNoaAutoReply,
   onChangeDefaultParallelRule,
   onSaveToCloud,
   onRollbackVersion,
@@ -102,11 +106,55 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
   const [subView, setSubView] = useState<StudioSubView>('cloud_editor');
   const [diffSummary, setDiffSummary] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const [liveAutoSync, setLiveAutoSync] = useState(false);
   const [cloudBanner, setCloudBanner] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [newRuleTitle, setNewRuleTitle] = useState('');
   const [newRuleInstruction, setNewRuleInstruction] = useState('');
   const [newRuleCategory, setNewRuleCategory] = useState<BehaviorRuleDef['category']>('logistics');
+
+  const lastAutoSyncSignatureRef = useRef<string>('');
+  const onSaveRef = useRef(onSaveToCloud);
+  onSaveRef.current = onSaveToCloud;
+
+  useEffect(() => {
+    const signature = JSON.stringify({
+      toolsCount: tools.length,
+      toolsNames: tools.map((t) => t.name),
+      behaviorRules,
+      systemPrompt,
+      hotReloadEnabled,
+      noaAutoReplyEnabled,
+      defaultParallelRule,
+    });
+    if (!liveAutoSync || !operator.canEditCloud) {
+      lastAutoSyncSignatureRef.current = signature;
+      return;
+    }
+    if (signature === lastAutoSyncSignatureRef.current) return;
+
+    const timer = setTimeout(async () => {
+      lastAutoSyncSignatureRef.current = signature;
+      const res = await onSaveRef.current('סנכרון חי אוטומטי אונליין (Live Edit)');
+      if (res.ok) {
+        setCloudBanner({
+          ok: true,
+          text: `סונכרן אונליין בזמן אמת (Hot Reload #${res.hotReloadRevision || syncStatus.hotReloadRevision})`,
+        });
+      }
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [
+    liveAutoSync,
+    operator.canEditCloud,
+    tools,
+    behaviorRules,
+    systemPrompt,
+    hotReloadEnabled,
+    noaAutoReplyEnabled,
+    defaultParallelRule,
+    syncStatus.hotReloadRevision,
+  ]);
 
   const handlePublishCloud = async () => {
     setIsSaving(true);
@@ -205,15 +253,26 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
         </div>
 
         {/* Publish & Hot Reload Bar */}
-        <div className="pt-4 border-t border-slate-100 flex flex-col md:flex-row md:items-center gap-3">
+        <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center gap-3">
           <input
             type="text"
             value={diffSummary}
             onChange={(e) => setDiffSummary(e.target.value)}
             placeholder="תיאור השינוי לגרסה החדשה (למשל: הוספת כלי בדיקת פקדון או עדכון פרומפט v7.1)..."
             disabled={!operator.canEditCloud}
-            className="flex-1 px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500 disabled:opacity-60"
+            className="flex-1 min-w-[220px] px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500 disabled:opacity-60"
           />
+
+          <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              checked={noaAutoReplyEnabled}
+              onChange={(e) => onChangeNoaAutoReply(e.target.checked)}
+              disabled={!operator.canEditCloud}
+              className="rounded border-slate-300 text-emerald-600"
+            />
+            <span>מענה אוטומטי נועה פעיל</span>
+          </label>
 
           <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer shrink-0">
             <input
@@ -223,7 +282,18 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
               disabled={!operator.canEditCloud}
               className="rounded border-slate-300 text-blue-600"
             />
-            <span>Hot Reload אוטומטי לשרת המקומי</span>
+            <span>Hot Reload אוטומטי</span>
+          </label>
+
+          <label className="inline-flex items-center gap-2 text-xs font-medium text-blue-800 cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              checked={liveAutoSync}
+              onChange={(e) => setLiveAutoSync(e.target.checked)}
+              disabled={!operator.canEditCloud}
+              className="rounded border-slate-300 text-blue-600"
+            />
+            <span>עריכה אונליין חיה (Auto-Push)</span>
           </label>
 
           <button

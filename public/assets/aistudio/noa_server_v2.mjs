@@ -410,6 +410,7 @@ const chatControlModes = new Map();
 
 let cloudHotReloadRevision = 0;
 let cloudHotReloadEnabled = true;
+let cloudNoaAutoReplyEnabled = true;
 let cloudDefaultParallelRule = 'silent_when_rami_writes';
 let cloudBehaviorRules = [
   {
@@ -439,6 +440,32 @@ let lastCanvasSyncOk = false;
 let lastCanvasSyncAt = '';
 let lastFirebaseSyncOk = false;
 let lastHotReloadSyncAt = '';
+let canvasHttp404CooldownUntil = 0;
+let canvasWsConnected = false;
+let canvasWsClient = null;
+const processedOutboxIds = new Set();
+const localSseClients = new Set();
+
+function broadcastLocalSse(event, data) {
+  const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of localSseClients) {
+    try {
+      res.write(frame);
+    } catch {
+      localSseClients.delete(res);
+    }
+  }
+}
+
+function sendCanvasWs(event, data) {
+  try {
+    if (canvasWsClient && canvasWsClient.readyState === 1) {
+      canvasWsClient.send(JSON.stringify({ event, data }));
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
 
 function sanitizeFirebaseKey(key) {
   return String(key || '').replace(/[.#$\[\]]/g, '_');
@@ -546,7 +573,20 @@ async function syncEventToCanvasAndFirebase(payload) {
   const { msgEntry, chatState } = recordLocalChatSnapshot(payload);
   const safeKey = sanitizeFirebaseKey(payload.chatId);
 
+  broadcastLocalSse('message_added', {
+    chatId: payload.chatId,
+    message: msgEntry,
+    chat: chatState,
+  });
+
+  const wsSent = sendCanvasWs('bridge:sync_message', payload);
+  if (wsSent) {
+    lastCanvasSyncOk = true;
+    lastCanvasSyncAt = nowIL().hm;
+  }
+
   const canvasPromise = (async () => {
+    if (wsSent || Date.now() < canvasHttp404CooldownUntil) return wsSent;
     try {
       const res = await fetch(`${CANVAS_SYNC_URL}/api/whatsapp-bridge/sync`, {
         method: 'POST',
@@ -554,6 +594,10 @@ async function syncEventToCanvasAndFirebase(payload) {
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(4500),
       });
+      if (res.status === 404) {
+        canvasHttp404CooldownUntil = Date.now() + 60000;
+        return false;
+      }
       if (res.ok) {
         lastCanvasSyncOk = true;
         lastCanvasSyncAt = nowIL().hm;
@@ -610,15 +654,28 @@ async function syncAckToCanvasAndFirebase(chatId, waMessageId, readStatus) {
     if (item.chatId === chatId && item.meta?.waMessageId === waMessageId) {
       item.meta.readStatus = readStatus;
       item.meta.acked = readStatus === 'delivered' || readStatus === 'read';
+      broadcastLocalSse('message_status_updated', {
+        chatId,
+        messageId: item.id,
+        readStatus,
+      });
     }
   }
 
-  const canvasAck = fetch(`${CANVAS_SYNC_URL}/api/whatsapp-bridge/ack`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chatId, waMessageId, readStatus }),
-    signal: AbortSignal.timeout(4000),
-  }).catch(() => {});
+  const wsAcked = sendCanvasWs('bridge:ack', { chatId, waMessageId, readStatus });
+  const canvasAck =
+    wsAcked || Date.now() < canvasHttp404CooldownUntil
+      ? Promise.resolve()
+      : fetch(`${CANVAS_SYNC_URL}/api/whatsapp-bridge/ack`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chatId, waMessageId, readStatus }),
+          signal: AbortSignal.timeout(4000),
+        })
+          .then((r) => {
+            if (r.status === 404) canvasHttp404CooldownUntil = Date.now() + 60000;
+          })
+          .catch(() => {});
 
   const safeChat = sanitizeFirebaseKey(chatId);
   const safeMsg = sanitizeFirebaseKey(waMessageId);
@@ -634,6 +691,64 @@ async function syncAckToCanvasAndFirebase(chatId, waMessageId, readStatus) {
   await Promise.allSettled([canvasAck, firebaseAck]);
 }
 
+async function deliverOutboxItem(item) {
+  if (!item || !item.id || !item.chatId || !item.text) return false;
+  if (processedOutboxIds.has(item.id)) return false;
+  processedOutboxIds.add(item.id);
+  if (processedOutboxIds.size > 500) {
+    const oldest = processedOutboxIds.values().next().value;
+    if (oldest) processedOutboxIds.delete(oldest);
+  }
+
+  const targetJid = String(item.chatId).trim();
+  if (isHarelBlocked(targetJid)) {
+    sendCanvasWs('bridge:outbox_ack', {
+      outboxId: item.id,
+      status: 'failed',
+      error: 'HAREL_HARD_BLOCK',
+    });
+    return false;
+  }
+
+  if (!clientNoa || !isNoaReady) {
+    processedOutboxIds.delete(item.id);
+    return false;
+  }
+
+  try {
+    registerNoaOutgoingMessage(item.text);
+    const sent = await clientNoa.sendMessage(targetJid, String(item.text).trim(), {
+      sendSeen: false,
+    });
+    const waMessageId = sent?.id?._serialized || `rami_out_${Date.now()}`;
+    const ackPayload = { outboxId: item.id, status: 'dispatched', waMessageId };
+    if (!sendCanvasWs('bridge:outbox_ack', ackPayload)) {
+      fetch(`${CANVAS_SYNC_URL}/api/whatsapp-bridge/outbox-ack`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(ackPayload),
+        signal: AbortSignal.timeout(3500),
+      }).catch(() => {});
+    }
+    if (FIREBASE_RTDB_URL) {
+      fetch(buildFirebaseUrl(`outbox/${sanitizeFirebaseKey(item.id)}/status`), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify('dispatched'),
+        signal: AbortSignal.timeout(3500),
+      }).catch(() => {});
+    }
+    return true;
+  } catch (err) {
+    sendCanvasWs('bridge:outbox_ack', {
+      outboxId: item.id,
+      status: 'failed',
+      error: err.message,
+    });
+    return false;
+  }
+}
+
 function applyCloudHotReloadPayload(data) {
   if (!data) return false;
   const rev = Number(data.revision || data.hotReloadRevision || 0);
@@ -647,6 +762,9 @@ function applyCloudHotReloadPayload(data) {
     }
     if (typeof cfg.hotReloadEnabled === 'boolean') {
       cloudHotReloadEnabled = cfg.hotReloadEnabled;
+    }
+    if (typeof cfg.noaAutoReplyEnabled === 'boolean') {
+      cloudNoaAutoReplyEnabled = cfg.noaAutoReplyEnabled;
     }
     if (cfg.defaultParallelRule) {
       cloudDefaultParallelRule = cfg.defaultParallelRule;
@@ -678,6 +796,14 @@ function applyCloudHotReloadPayload(data) {
     }
   }
 
+  if (Array.isArray(data.pendingOutbox) && data.pendingOutbox.length > 0) {
+    for (const outItem of data.pendingOutbox) {
+      if (outItem?.status === 'pending') {
+        deliverOutboxItem(outItem).catch(() => {});
+      }
+    }
+  }
+
   if (rev > cloudHotReloadRevision) {
     cloudHotReloadRevision = rev;
     console.log(`🔄 Hot Reload #${cloudHotReloadRevision} סונכרן מהענן בהצלחה`);
@@ -687,18 +813,22 @@ function applyCloudHotReloadPayload(data) {
 }
 
 async function pullHotReloadState() {
-  try {
-    const res = await fetch(HOT_RELOAD_URL, {
-      method: 'GET',
-      signal: AbortSignal.timeout(4500),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.ok) {
-        return applyCloudHotReloadPayload(data);
+  if (Date.now() >= canvasHttp404CooldownUntil) {
+    try {
+      const res = await fetch(HOT_RELOAD_URL, {
+        method: 'GET',
+        signal: AbortSignal.timeout(4500),
+      });
+      if (res.status === 404) {
+        canvasHttp404CooldownUntil = Date.now() + 60000;
+      } else if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok) {
+          return applyCloudHotReloadPayload(data);
+        }
       }
-    }
-  } catch (_) {}
+    } catch (_) {}
+  }
 
   if (FIREBASE_RTDB_URL) {
     try {
@@ -717,8 +847,93 @@ async function pullHotReloadState() {
   return false;
 }
 
+function getWebSocketCtor() {
+  if (typeof globalThis.WebSocket === 'function') return globalThis.WebSocket;
+  try {
+    const wsPkg = require('ws');
+    return wsPkg.WebSocket || wsPkg;
+  } catch {
+    return null;
+  }
+}
+
+let wsReconnectTimer = null;
+function connectCanvasWebSocket() {
+  const WsCtor = getWebSocketCtor();
+  if (!WsCtor) return;
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+
+  try {
+    const wsBase = CANVAS_SYNC_URL.replace(/^http/i, 'ws');
+    const wsUrl = `${wsBase}/ws/realtime?client=bridge`;
+    const ws = new WsCtor(wsUrl);
+    canvasWsClient = ws;
+
+    const onOpen = () => {
+      canvasWsConnected = true;
+      lastCanvasSyncOk = true;
+      lastCanvasSyncAt = nowIL().hm;
+      sendCanvasWs('bridge:hello', {
+        whatsappReady: isNoaReady,
+        hotReloadRevision: cloudHotReloadRevision,
+        bridgePort: PORT,
+      });
+      console.log(`🔌 WebSocket מחובר דו-כיוונית אל Canvas (${wsUrl})`);
+    };
+
+    const onMessage = (rawData) => {
+      try {
+        const raw = typeof rawData === 'string' ? rawData : rawData?.data ? String(rawData.data) : String(rawData);
+        const parsed = JSON.parse(raw);
+        const ev = parsed?.event;
+        const data = parsed?.data || {};
+        if (ev === 'hot_reload_sync') {
+          applyCloudHotReloadPayload(data);
+        } else if (ev === 'chat_mode_updated' && data.chatId) {
+          const prev = chatControlModes.get(data.chatId) || { lastRamiTs: 0, lastCustomerTs: 0 };
+          chatControlModes.set(data.chatId, {
+            ...prev,
+            workMode: data.workMode || prev.workMode || 'auto',
+            parallelRule: data.parallelRule || prev.parallelRule || cloudDefaultParallelRule,
+          });
+          console.log(`🎛️ מצב שיחה עודכן בזמן אמת: ${data.chatId} -> ${data.workMode}`);
+        } else if (ev === 'outbox:send') {
+          deliverOutboxItem(data).catch(() => {});
+        }
+      } catch (_) {}
+    };
+
+    const onClose = () => {
+      canvasWsConnected = false;
+      if (canvasWsClient === ws) canvasWsClient = null;
+      if (!wsReconnectTimer) {
+        wsReconnectTimer = setTimeout(() => {
+          wsReconnectTimer = null;
+          connectCanvasWebSocket();
+        }, 6000);
+      }
+    };
+
+    if (typeof ws.addEventListener === 'function') {
+      ws.addEventListener('open', onOpen);
+      ws.addEventListener('message', onMessage);
+      ws.addEventListener('close', onClose);
+      ws.addEventListener('error', () => {});
+    } else if (typeof ws.on === 'function') {
+      ws.on('open', onOpen);
+      ws.on('message', onMessage);
+      ws.on('close', onClose);
+      ws.on('error', () => {});
+    }
+  } catch (_) {}
+}
+
 let hotReloadTimer = null;
 function startCloudHotReloadPoller() {
+  connectCanvasWebSocket();
   if (hotReloadTimer) return;
   pullHotReloadState().catch(() => {});
   hotReloadTimer = setInterval(() => {
@@ -743,6 +958,14 @@ function evaluateChatAutomationGate(chatId, messageText) {
       fillToolsOnly: false,
       reason: 'HAREL_HARD_BLOCK',
       detail: 'חסימה הרמטית להראל אידלסון (050-5227724)',
+    };
+  }
+  if (!cloudNoaAutoReplyEnabled) {
+    return {
+      allowed: false,
+      fillToolsOnly: false,
+      reason: 'GLOBAL_AUTO_REPLY_PAUSED',
+      detail: 'מענה אוטומטי של נועה מושהה גלובלית מהקנבס',
     };
   }
   if (agentState.allMuted || agentState.commandMode === 'manual_off') {
@@ -2154,6 +2377,8 @@ app.get('/health', (_req, res) => {
     toolsCount: Object.keys(BRAIN_TOOLS).length,
     geminiKeysCount: RAW_GEMINI_KEYS.length,
     hotReloadRevision: cloudHotReloadRevision,
+    noaAutoReplyEnabled: cloudNoaAutoReplyEnabled,
+    canvasWsConnected,
     canvasSyncUrl: CANVAS_SYNC_URL,
     firebaseRtdbUrl: FIREBASE_RTDB_URL,
     gasEndpoint: GAS_EXEC_URL,
@@ -2169,8 +2394,10 @@ app.get('/api/status', (_req, res) => {
     hasQrPending: Boolean(latestQrDataUrl && !isNoaReady),
     commandMode: agentState.commandMode,
     allMuted: Boolean(agentState.allMuted),
+    noaAutoReplyEnabled: cloudNoaAutoReplyEnabled,
     hotReloadRevision: cloudHotReloadRevision,
     lastHotReloadSyncAt,
+    canvasWsConnected,
     lastCanvasSyncOk,
     lastCanvasSyncAt,
     lastFirebaseSyncOk,
@@ -2180,6 +2407,37 @@ app.get('/api/status', (_req, res) => {
     trucks: TRUCK_SPECS,
     tools: Object.keys(BRAIN_TOOLS),
   });
+});
+
+app.get('/api/realtime/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  localSseClients.add(res);
+  const keepalive = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      clearInterval(keepalive);
+    }
+  }, 25000);
+  req.on('close', () => {
+    clearInterval(keepalive);
+    localSseClients.delete(res);
+  });
+});
+
+app.post('/api/chat-mode', (req, res) => {
+  const { chatId, workMode, parallelRule } = req.body || {};
+  if (!chatId) return res.status(400).json({ ok: false, error: 'missing_chatId' });
+  const prev = chatControlModes.get(chatId) || { lastRamiTs: 0, lastCustomerTs: 0 };
+  chatControlModes.set(chatId, {
+    ...prev,
+    workMode: workMode || prev.workMode || 'auto',
+    parallelRule: parallelRule || prev.parallelRule || cloudDefaultParallelRule,
+  });
+  return res.json({ ok: true, chatId, control: chatControlModes.get(chatId) });
 });
 
 app.get('/api/live-messages', (req, res) => {
@@ -2353,12 +2611,22 @@ function initWhatsAppClients() {
     isNoaReady = true;
     latestQrDataUrl = '';
     console.log('✅ נועה AI v2 מחוברת ל-WhatsApp Web ומסונכרנת ל-Canvas בזמן אמת!');
+    sendCanvasWs('bridge:hello', {
+      whatsappReady: true,
+      hotReloadRevision: cloudHotReloadRevision,
+      bridgePort: PORT,
+    });
     startNoaTasksEngine();
     pullHotReloadState().catch(() => {});
   });
 
   clientNoa.on('disconnected', (reason) => {
     isNoaReady = false;
+    sendCanvasWs('bridge:hello', {
+      whatsappReady: false,
+      hotReloadRevision: cloudHotReloadRevision,
+      bridgePort: PORT,
+    });
     console.warn('⚠️ WhatsApp נותק:', reason);
   });
 

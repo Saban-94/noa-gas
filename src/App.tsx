@@ -118,8 +118,6 @@ export function App() {
 
   const operator = OPERATOR_PROFILES[operatorRole];
 
-  const realtime = useFirebaseRealtimeLayer(operator, soundEnabled);
-
   const [env, setEnv] = useState<ParsedEnvConfig>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -131,10 +129,13 @@ export function App() {
     return DEFAULT_ENV_CONFIG;
   });
 
+  const realtime = useFirebaseRealtimeLayer(operator, soundEnabled, env.firebaseRtdbUrl);
+
   const [tools, setTools] = useState<ServerToolDef[]>(INITIAL_TOOLS);
   const [behaviorRules, setBehaviorRules] = useState<BehaviorRuleDef[]>(INITIAL_BEHAVIOR_RULES);
   const [systemPrompt, setSystemPrompt] = useState<string>(DEFAULT_PROMPT_V71);
   const [hotReloadEnabled, setHotReloadEnabled] = useState<boolean>(true);
+  const [noaAutoReplyEnabled, setNoaAutoReplyEnabled] = useState<boolean>(true);
   const [defaultParallelRule, setDefaultParallelRule] =
     useState<ParallelInterventionRule>('silent_when_rami_writes');
 
@@ -154,6 +155,9 @@ export function App() {
         setSystemPrompt(realtime.cloudConfig.systemPrompt);
       }
       setHotReloadEnabled(Boolean(realtime.cloudConfig.hotReloadEnabled));
+      if (typeof realtime.cloudConfig.noaAutoReplyEnabled === 'boolean') {
+        setNoaAutoReplyEnabled(realtime.cloudConfig.noaAutoReplyEnabled);
+      }
       if (realtime.cloudConfig.defaultParallelRule) {
         setDefaultParallelRule(realtime.cloudConfig.defaultParallelRule);
       }
@@ -259,8 +263,20 @@ export function App() {
     setEndpoints((prev) => prev.map((e) => ({ ...e, status: 'checking', detail: 'בודק חיבור...' })));
 
     try {
+      if (realtime.syncStatus.apiAvailable === false) {
+        setEndpoints((prev) =>
+          prev.map((e) => ({
+            ...e,
+            status: 'idle',
+            detail: 'סנכרון ישיר / מטמון פעיל (שרת /api לא זמין)',
+          }))
+        );
+        return;
+      }
+
       const snapRes = await fetch('/api/connection-snapshot');
-      if (snapRes.ok) {
+      const snapCt = snapRes.headers.get('content-type') || '';
+      if (snapRes.ok && snapCt.includes('application/json')) {
         const snap = await snapRes.json();
         if (snap.config) {
           const nonEmptyConfig = Object.fromEntries(
@@ -279,7 +295,8 @@ export function App() {
       }
 
       const fullRes = await fetch('/api/full-connect', { method: 'POST' });
-      if (fullRes.ok) {
+      const fullCt = fullRes.headers.get('content-type') || '';
+      if (fullRes.ok && fullCt.includes('application/json')) {
         const data = await fullRes.json();
         if (Array.isArray(data.endpoints)) {
           setEndpoints(data.endpoints);
@@ -323,15 +340,23 @@ export function App() {
             )
           );
         }
+      } else if (fullRes.status === 404 || !fullCt.includes('application/json')) {
+        setEndpoints((prev) =>
+          prev.map((e) => ({
+            ...e,
+            status: 'idle',
+            detail: 'פועל במצב דפדפן/גשר מקומי (ללא 404)',
+          }))
+        );
       }
     } catch {
       setEndpoints((prev) =>
-        prev.map((e) => ({ ...e, status: 'error', detail: 'שגיאת תקשורת מול שרת הסטודיו' }))
+        prev.map((e) => ({ ...e, status: 'idle', detail: 'פועל בגיבוי גשר מקומי ומטמון' }))
       );
     } finally {
       setIsFullConnecting(false);
     }
-  }, [mapCatalogRows, simRequestsCount]);
+  }, [mapCatalogRows, simRequestsCount, realtime.syncStatus.apiAvailable]);
 
   useEffect(() => {
     runFullConnect();
@@ -447,6 +472,10 @@ export function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code: codeToVerify }),
         });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) {
+          throw new Error('fallback');
+        }
         const data = await res.json();
         if (data.valid) {
           setNodeVerifyState({ status: 'valid', errors: [] });
@@ -542,12 +571,17 @@ export function App() {
   );
 
   const handleLoadAttachedServerFile = useCallback(async () => {
-    const res = await fetch('/api/attached-server-file');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.ok && typeof data.content === 'string') {
-        handleLoadRawServerCode(data.fileName || 'noa_server_2_988b76d9.mjs', data.content);
+    try {
+      const res = await fetch('/api/attached-server-file');
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = await res.json();
+        if (data.ok && typeof data.content === 'string') {
+          handleLoadRawServerCode(data.fileName || 'noa_server_2_988b76d9.mjs', data.content);
+        }
       }
+    } catch {
+      // ignore offline
     }
   }, [handleLoadRawServerCode]);
 
@@ -732,11 +766,21 @@ export function App() {
             <span className="text-slate-500">סנכרון Real-time:</span>
             <span
               className={`inline-flex items-center gap-1 font-semibold ${
-                realtime.syncStatus.sseConnected ? 'text-emerald-700' : 'text-amber-700'
+                realtime.syncStatus.wsConnected || realtime.syncStatus.sseConnected || realtime.syncStatus.localBridgeConnected
+                  ? 'text-emerald-700'
+                  : 'text-amber-700'
               }`}
             >
               <Radio className="w-3 h-3" />
-              <span>{realtime.syncStatus.sseConnected ? 'מחובר' : 'מקומי'}</span>
+              <span>
+                {realtime.syncStatus.wsConnected
+                  ? 'WebSocket חי'
+                  : realtime.syncStatus.sseConnected
+                  ? 'SSE חי'
+                  : realtime.syncStatus.localBridgeConnected
+                  ? 'גשר מקומי'
+                  : 'מטמון מקומי'}
+              </span>
             </span>
           </div>
           <div className="flex items-center justify-between">
@@ -832,7 +876,15 @@ export function App() {
               syncStatus={realtime.syncStatus}
               operator={operator}
               soundEnabled={soundEnabled}
+              localBridgeUrl={realtime.localBridgeUrl}
+              noaAutoReplyEnabled={noaAutoReplyEnabled}
               onToggleSound={() => setSoundEnabled((s) => !s)}
+              onChangeLocalBridgeUrl={realtime.setLocalBridgeUrl}
+              onSyncLocalBridge={realtime.syncWithLocalBridge}
+              onToggleGlobalNoaAutoReply={async (enabled) => {
+                setNoaAutoReplyEnabled(enabled);
+                return realtime.toggleGlobalNoaAutoReply(enabled);
+              }}
               onUpdateChatSettings={realtime.updateChatSettings}
               onSendMessage={realtime.sendMessage}
               onRecordTelemetry={(latencyMs) => {
@@ -848,6 +900,7 @@ export function App() {
               behaviorRules={behaviorRules}
               systemPrompt={systemPrompt}
               hotReloadEnabled={hotReloadEnabled}
+              noaAutoReplyEnabled={noaAutoReplyEnabled}
               defaultParallelRule={defaultParallelRule}
               versions={realtime.versions}
               syncStatus={realtime.syncStatus}
@@ -855,6 +908,7 @@ export function App() {
               onChangeBehaviorRules={setBehaviorRules}
               onChangeSystemPrompt={setSystemPrompt}
               onChangeHotReload={setHotReloadEnabled}
+              onChangeNoaAutoReply={setNoaAutoReplyEnabled}
               onChangeDefaultParallelRule={setDefaultParallelRule}
               onSaveToCloud={(diffSummary) =>
                 realtime.saveCloudConfig({
@@ -862,6 +916,7 @@ export function App() {
                   behaviorRules,
                   systemPrompt,
                   hotReloadEnabled,
+                  noaAutoReplyEnabled,
                   defaultParallelRule,
                   diffSummary,
                 })

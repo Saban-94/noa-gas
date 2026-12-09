@@ -942,10 +942,21 @@ const CANVAS_SYNC_URL = (process.env.CANVAS_SYNC_URL || 'http://localhost:3000')
 const liveMessagesBuffer = [];
 const liveChatStates = new Map();
 const takeoverChatModes = new Map();
+const localSseClients = new Set();
+const processedOutboxIds = new Set();
 let cloudHotReloadRevision = 0;
+let cloudNoaAutoReplyEnabled = true;
+let canvasHttp404CooldownUntil = 0;
 
 function sanitizeFirebaseKey(key) {
   return String(key || '').replace(/[.#$\\[\\]]/g, '_');
+}
+
+function broadcastLocalSse(event, data) {
+  const frame = 'event: ' + event + '\\ndata: ' + JSON.stringify(data) + '\\n\\n';
+  for (const r of localSseClients) {
+    try { r.write(frame); } catch { localSseClients.delete(r); }
+  }
 }
 
 async function syncEventToCanvasAndFirebase(payload) {
@@ -971,14 +982,20 @@ async function syncEventToCanvasAndFirebase(payload) {
   };
   liveMessagesBuffer.push(msgEntry);
   if (liveMessagesBuffer.length > 250) liveMessagesBuffer.shift();
-  liveChatStates.set(payload.chatId, { chatId: payload.chatId, lastMessageText: payload.text, lastMessageTs: nowTs, lastRamiTs: payload.role === 'rami' ? nowTs : (liveChatStates.get(payload.chatId)?.lastRamiTs || 0) });
+  const chatSnap = { chatId: payload.chatId, lastMessageText: payload.text, lastMessageTs: nowTs, lastRamiTs: payload.role === 'rami' ? nowTs : (liveChatStates.get(payload.chatId)?.lastRamiTs || 0) };
+  liveChatStates.set(payload.chatId, chatSnap);
+  broadcastLocalSse('message_added', { chatId: payload.chatId, message: msgEntry, chat: chatSnap });
+
+  const canvasTask = Date.now() < canvasHttp404CooldownUntil
+    ? Promise.resolve()
+    : fetch(\`\${CANVAS_SYNC_URL}/api/whatsapp-bridge/sync\`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }).then((r) => { if (r.status === 404) canvasHttp404CooldownUntil = Date.now() + 60000; }).catch(() => {});
 
   await Promise.allSettled([
-    fetch(\`\${CANVAS_SYNC_URL}/api/whatsapp-bridge/sync\`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    }).catch(() => {}),
+    canvasTask,
     FIREBASE_RTDB_URL
       ? fetch(\`\${FIREBASE_RTDB_URL.replace(/\\/$/, '')}/messages/\${sanitizeFirebaseKey(payload.chatId)}/\${sanitizeFirebaseKey(msgEntry.id)}.json\`, {
           method: 'PUT',
@@ -991,15 +1008,16 @@ async function syncEventToCanvasAndFirebase(payload) {
 }
 
 async function syncAckToCanvasAndFirebase(chatId, waMessageId, readStatus) {
-  if (!chatId || !waMessageId || !readStatus) return;
+  if (!chatId || !waMessageId || !readStatus || Date.now() < canvasHttp404CooldownUntil) return;
   await fetch(\`\${CANVAS_SYNC_URL}/api/whatsapp-bridge/ack\`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chatId, waMessageId, readStatus })
-  }).catch(() => {});
+  }).then((r) => { if (r.status === 404) canvasHttp404CooldownUntil = Date.now() + 60000; }).catch(() => {});
 }
 
 function isChatTakeoverActive(chatId) {
+  if (!cloudNoaAutoReplyEnabled) return true;
   const rec = takeoverChatModes.get(chatId);
   const mode = typeof rec === 'string' ? rec : rec?.workMode;
   return mode === 'takeover' || mode === 'readonly';
@@ -1008,16 +1026,38 @@ function isChatTakeoverActive(chatId) {
 function startCloudHotReloadPoller() {
   const hotReloadUrl = process.env.NOA_STUDIO_HOT_RELOAD_URL || \`\${CANVAS_SYNC_URL}/api/hot-reload\`;
   setInterval(async () => {
+    if (Date.now() < canvasHttp404CooldownUntil) return;
     try {
       const res = await fetch(hotReloadUrl);
+      if (res.status === 404) {
+        canvasHttp404CooldownUntil = Date.now() + 60000;
+        return;
+      }
       if (!res.ok) return;
       const data = await res.json();
       if (data && data.ok) {
         if (data.cloudConfig && data.cloudConfig.systemPrompt) noaSystemPrompt = data.cloudConfig.systemPrompt;
+        if (data.cloudConfig && typeof data.cloudConfig.noaAutoReplyEnabled === 'boolean') {
+          cloudNoaAutoReplyEnabled = data.cloudConfig.noaAutoReplyEnabled;
+        }
         if (Array.isArray(data.chatModes)) {
           takeoverChatModes.clear();
           for (const item of data.chatModes) {
             if (item && item.chatId) takeoverChatModes.set(item.chatId, item);
+          }
+        }
+        if (Array.isArray(data.pendingOutbox) && typeof isNoaReady !== 'undefined' && isNoaReady && clientNoa) {
+          for (const outItem of data.pendingOutbox) {
+            if (outItem?.status === 'pending' && !processedOutboxIds.has(outItem.id) && !isHarelBlocked(outItem.chatId)) {
+              processedOutboxIds.add(outItem.id);
+              registerNoaOutgoingMessage(outItem.text);
+              const sent = await clientNoa.sendMessage(outItem.chatId, outItem.text, { sendSeen: false }).catch(() => null);
+              fetch(\`\${CANVAS_SYNC_URL}/api/whatsapp-bridge/outbox-ack\`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ outboxId: outItem.id, status: sent ? 'dispatched' : 'failed', waMessageId: sent?.id?._serialized || '' })
+              }).catch(() => {});
+            }
           }
         }
         if (data.revision > cloudHotReloadRevision) {
@@ -1311,11 +1351,28 @@ app.get('/api/status', (_req, res) => {
     ok: true,
     service: 'noa-server-v2',
     whatsappReady: isNoaReady,
+    noaAutoReplyEnabled: cloudNoaAutoReplyEnabled,
     hotReloadRevision: cloudHotReloadRevision,
     bufferedMessagesCount: liveMessagesBuffer.length,
     trackedChatsCount: liveChatStates.size,
     tools: Object.keys(BRAIN_TOOLS)
   });
+});
+
+app.get('/api/realtime/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  localSseClients.add(res);
+  req.on('close', () => localSseClients.delete(res));
+});
+
+app.post('/api/chat-mode', (req, res) => {
+  const { chatId, workMode, parallelRule } = req.body || {};
+  if (!chatId) return res.status(400).json({ ok: false, error: 'missing_chatId' });
+  takeoverChatModes.set(chatId, { chatId, workMode: workMode || 'auto', parallelRule: parallelRule || 'silent_when_rami_writes' });
+  return res.json({ ok: true });
 });
 
 app.get('/api/live-messages', (req, res) => {
@@ -1468,9 +1525,12 @@ function initWhatsAppClients() {
 }
 
 app.post('/api/hot-reload-apply', (req, res) => {
-  const { systemPrompt: nextPrompt, takeoverChats } = req.body || {};
+  const { systemPrompt: nextPrompt, noaAutoReplyEnabled: nextAuto, takeoverChats } = req.body || {};
   if (typeof nextPrompt === 'string' && nextPrompt.trim()) {
     noaSystemPrompt = nextPrompt;
+  }
+  if (typeof nextAuto === 'boolean') {
+    cloudNoaAutoReplyEnabled = nextAuto;
   }
   if (Array.isArray(takeoverChats)) {
     takeoverChatModes.clear();
