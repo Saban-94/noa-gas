@@ -354,10 +354,12 @@ export function App() {
     return buildServerModules({
       env,
       tools,
+      behaviorRules,
+      systemPrompt,
       dedupeGeminiKeys,
       moduleOverrides,
     });
-  }, [loadedServerFile, env, tools, dedupeGeminiKeys, moduleOverrides]);
+  }, [loadedServerFile, env, tools, behaviorRules, systemPrompt, dedupeGeminiKeys, moduleOverrides]);
 
   const rawAssembledCode = useMemo(
     () => assembleFullServerCode(modules, loadedServerFile ? '\n' : '\n\n'),

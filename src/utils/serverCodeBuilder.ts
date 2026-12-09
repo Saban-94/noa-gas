@@ -1,10 +1,17 @@
-import { CodeModuleBlock, ParsedEnvConfig, ServerToolDef } from '../types/studio';
+import { BehaviorRuleDef, CodeModuleBlock, ParsedEnvConfig, ServerToolDef } from '../types/studio';
 
 function escapeJsSingle(str: string): string {
   return String(str || '')
     .replace(/\\/g, '\\\\')
     .replace(/'/g, "\\'")
     .replace(/\r?\n/g, ' ');
+}
+
+function escapeTemplateLiteral(str: string): string {
+  return String(str || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/`/g, '\\`')
+    .replace(/\$\{/g, '\\${');
 }
 
 function renderToolDefinitionCode(tool: ServerToolDef): string {
@@ -45,12 +52,23 @@ function renderCustomToolSwitchCase(tool: ServerToolDef): string {
 export interface BuildServerCodeOptions {
   env: ParsedEnvConfig;
   tools: ServerToolDef[];
+  behaviorRules?: BehaviorRuleDef[];
+  systemPrompt?: string;
   dedupeGeminiKeys: boolean;
   moduleOverrides: Record<string, string>;
 }
 
 export function buildServerModules(opts: BuildServerCodeOptions): CodeModuleBlock[] {
-  const { env, tools, dedupeGeminiKeys, moduleOverrides } = opts;
+  const { env, tools, behaviorRules = [], systemPrompt = '', dedupeGeminiKeys, moduleOverrides } = opts;
+
+  const activeRulesCode = JSON.stringify(
+    behaviorRules.filter((r) => r.enabled).map((r) => ({ id: r.id, title: r.title, instruction: r.instruction, category: r.category })),
+    null,
+    2
+  );
+  const embeddedPromptCode = escapeTemplateLiteral(
+    systemPrompt || 'את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בהוד השרון, בניהולו של ראמי מסארווה.'
+  );
 
   const customerTools = tools
     .filter((t) => t.circle === 'customer' || t.circle === 'both')
@@ -549,15 +567,19 @@ async function runBrainLoop({ system, circle, historyKey, userText, ctx }) {
   return reply;
 }
 
+const CLOUD_BEHAVIOR_RULES = ${activeRulesCode};
+
 function brainRuntimeBlock() {
   const n = nowIL();
+  const rulesLines = CLOUD_BEHAVIOR_RULES.map((r) => \`- \${r.title}: \${r.instruction}\`);
   return [
-    '--- הנחיות הרצה (מהשרת) ---',
+    '--- הנחיות הרצה וכללי ענן פעילים (Hot Reload) ---',
     \`- עכשיו: יום \${NOA_DAYS[n.dow]} \${fmtILDate(n)} \${n.hm} (שעון ישראל).\`,
     '- מספר הטלפון של הפונה מוזרק על ידי השרת. אין לבקש מספר מגוף ההודעה.',
     '- לפני רישום הזמנה: סיכום ואישור מפורש של הלקוח. לרשום פעם אחת בלבד.',
     '- מחירים, הנחות, תשלומים, תלונות ובקשת נציג: handoff_to_human.',
-    '- שאלה אחת בכל הודעה. טקסט וואטסאפ פשוט (*הדגשה*, בלי טבלאות).'
+    '- שאלה אחת בכל הודעה. טקסט וואטסאפ פשוט (*הדגשה*, בלי טבלאות).',
+    ...rulesLines
   ].join('\\n');
 }
 
@@ -589,6 +611,10 @@ async function runNoaAutonomousBrain(text, profile, phone, chatId) {
     userText: text,
     ctx: { phone, contactName: p.customerName || p.firstName || '' }
   });
+}
+
+async function runNoaUnifiedBrain(text, profile, phone, chatId) {
+  return runNoaAutonomousBrain(text, profile, phone, chatId);
 }`,
     },
     {
@@ -837,7 +863,7 @@ const NOA_PROMPT_FILE = process.env.NOA_PROMPT_FILE || path.join(__dirname, 'dat
 const AGENT_DATA_FILE = path.join(__dirname, 'data', 'noa-agent.json');
 const AGENT_HOURS = process.env.AGENT_HOURS || '${escapeJsSingle(env.agentHours)}';
 const AGENT_FULL_DAYS = process.env.AGENT_FULL_DAYS || '${escapeJsSingle(env.agentFullDays)}';
-let noaSystemPrompt = '';
+let noaSystemPrompt = \`${embeddedPromptCode}\`;
 
 function reloadNoaPrompt() {
   try {
