@@ -1,0 +1,199 @@
+export type StudioTab = 'canvas' | 'simulator' | 'metrics' | 'files';
+
+export interface ToolParamDef {
+  name: string;
+  type: 'string' | 'integer' | 'boolean';
+  description: string;
+  required: boolean;
+  enumValues?: string[];
+}
+
+export interface ServerToolDef {
+  id: string;
+  name: string;
+  description: string;
+  circle: 'customer' | 'owner' | 'both';
+  gasAction: string;
+  gasMethod: 'GET' | 'POST' | 'internal';
+  params: ToolParamDef[];
+  isCore?: boolean;
+  handlerCode?: string;
+}
+
+export interface ParsedEnvConfig {
+  bridgePort: string;
+  gasExecUrl: string;
+  gasToken: string;
+  hubUrl: string;
+  hubToken: string;
+  workerProxyUrl: string;
+  workerToken: string;
+  dispatchGroupId: string;
+  unifiedSpreadsheetId: string;
+  deliveryAuditSpreadsheetId: string;
+  firebaseRtdbUrl: string;
+  makeWebhookUrl: string;
+  ownerPhone: string;
+  ramiPhones: string;
+  harelPhones: string;
+  momPhones: string;
+  chameleonPhones: string;
+  agentHours: string;
+  agentFullDays: string;
+  brainProvider: 'gemini' | 'claude';
+  geminiKeys: string[];
+  ituranLastStopsJson: string;
+  draftMode: boolean;
+}
+
+export interface GeminiKeyMetric {
+  index: number;
+  label: string;
+  maskedKey: string;
+  rawHash: string;
+  status: 'active' | 'standby' | 'quota_exceeded' | 'duplicate' | 'error';
+  isDuplicate: boolean;
+  duplicateOfIndex?: number;
+  requestsCount: number;
+  avgLatencyMs: number;
+  quotaPercent: number;
+  liveNote?: string;
+}
+
+export interface LiveConnectionEndpoint {
+  id: string;
+  name: string;
+  target: string;
+  status: 'idle' | 'checking' | 'connected' | 'error';
+  latencyMs?: number;
+  detail: string;
+}
+
+export interface CodeModuleBlock {
+  id: string;
+  order: number;
+  title: string;
+  subtitle: string;
+  code: string;
+  startLine: number;
+  endLine: number;
+  isEdited: boolean;
+}
+
+export interface SyntaxErrorItem {
+  line: number;
+  column: number;
+  text: string;
+}
+
+export interface SyntaxValidationResult {
+  valid: boolean;
+  errors: SyntaxErrorItem[];
+  source: 'local' | 'node_esbuild';
+  stats: {
+    lines: number;
+    chars: number;
+    modulesCount: number;
+    hasEnvLoader: boolean;
+    hasGetGasConnector: boolean;
+    hasHarelBlock: boolean;
+    hasGroupSilence: boolean;
+    hasAppListen: boolean;
+    hasWhatsAppBoot: boolean;
+  };
+}
+
+export interface CatalogProduct {
+  sku: string;
+  name: string;
+  category: string;
+  unit: string;
+  pkg: string;
+  weightTon: number | string;
+  rules: string;
+  keywords: string[];
+  imageUrl: string;
+  youtubeUrl: string;
+}
+
+export interface IturanTruck {
+  id: string;
+  driver: string;
+  vehicleName: string;
+  plate: string;
+  gvwKg: number;
+  payloadLicenseKg: number;
+  safetyLimitKg: number;
+  craneModel: string;
+  ptoActive: boolean;
+  lastEventTime: string;
+  lastLocation: string;
+  currentLoadSummary: string;
+}
+
+export interface GasActionStatus {
+  action: string;
+  method: 'GET' | 'POST';
+  description: string;
+  status: 'idle' | 'ok' | 'error' | 'testing';
+  latencyMs?: number;
+  lastChecked?: string;
+  sampleNote?: string;
+}
+
+export interface SimulatorPersona {
+  id: string;
+  label: string;
+  name: string;
+  phone: string;
+  tier: string;
+  comaxNumber?: string;
+  activeSite?: string;
+  description: string;
+  notes: string;
+  quickPrompts: string[];
+}
+
+export interface ToolTraceItem {
+  name: string;
+  args: Record<string, unknown>;
+  resultSummary: string;
+  latencyMs: number;
+}
+
+export interface GuardrailCheckItem {
+  rule: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface SimulatorMessage {
+  id: string;
+  sender: 'user' | 'noa' | 'system';
+  text: string;
+  timestamp: string;
+  productCard?: CatalogProduct;
+  trace?: {
+    detectedTier: string;
+    activeStage: string;
+    recommendedTruck?: string;
+    toolsTriggered: ToolTraceItem[];
+    guardrailsChecked: GuardrailCheckItem[];
+    latencyMs: number;
+    modelUsed: string;
+    blocked?: boolean;
+    blockReason?: string;
+  };
+}
+
+export interface FileDiagnosticReport {
+  fileName: string;
+  fileType: 'server' | 'gas_connector' | 'check_gas' | 'env' | 'prompt';
+  linesCount: number;
+  detectedIssues: string[];
+  appliedFixes: string[];
+  extractedToolsCount: number;
+  extractedKeysCount: number;
+  duplicateKeysDetected: number;
+  timestamp: string;
+}

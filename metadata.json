@@ -1,0 +1,6 @@
+{
+  "name": "Noa Studio Architect & Live Server Canvas",
+  "description": "סטודיו לבנייה, עריכה וסימולציה של שרת נועה AI (ח. סבן חומרי בניין)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

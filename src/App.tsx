@@ -1,0 +1,663 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  Check,
+  Code2,
+  Copy,
+  FolderSync,
+  MessageSquare,
+} from 'lucide-react';
+import {
+  DEFAULT_ENV_CONFIG,
+  DEFAULT_PROMPT_V71,
+  INITIAL_CATALOG,
+  INITIAL_GAS_ACTIONS,
+  INITIAL_TOOLS,
+  INITIAL_TRUCKS,
+} from './data/initialServerData';
+import {
+  CatalogProduct,
+  FileDiagnosticReport,
+  GasActionStatus,
+  GeminiKeyMetric,
+  IturanTruck,
+  LiveConnectionEndpoint,
+  ParsedEnvConfig,
+  ServerToolDef,
+  StudioTab,
+} from './types/studio';
+import { assembleFullServerCode, buildServerModules } from './utils/serverCodeBuilder';
+import { validateJavaScriptSyntax } from './utils/syntaxValidator';
+import { analyzeUploadedFile } from './utils/fileAnalyzer';
+import { ServerCodeCanvas } from './components/ServerCodeCanvas';
+import { NoaLiveSimulator } from './components/NoaLiveSimulator';
+import { MetricsTelemetry } from './components/MetricsTelemetry';
+import { FilesEnvLoader } from './components/FilesEnvLoader';
+
+const STORAGE_KEY = 'noa_studio_architect_state_v2';
+
+const INITIAL_REPORTS: FileDiagnosticReport[] = [
+  {
+    fileName: '.env (סונכרן מלא מהשרת)',
+    fileType: 'env',
+    linesCount: 36,
+    detectedIssues: [
+      'נמצא מפתח Gemini כפול במשתנה GEMINI_API_KEY (מפתח #2 ומפתח #3 זהים)',
+      'GAS_TOKEN הוגדר תחת השם WA_TOKEN בלבד — סונכרן אוטומטית ב-callSabanBackend',
+      'CHAMELEON_PHONES היה ריק — הופעל גיבוי אוטומטי ל-OWNER_PHONE (972508861080)',
+    ],
+    appliedFixes: [
+      'חוברו כתובות GAS_EXEC_URL, HUB_URL, APPS_SCRIPT_URL ו-FIREBASE_RTDB_URL',
+      'עודכן מזהה הגיליון המאוחד (UNIFIED_SPREADSHEET_ID) והוספו MOM_PHONES ו-AGENT_HOURS',
+    ],
+    extractedToolsCount: 0,
+    extractedKeysCount: 3,
+    duplicateKeysDetected: 1,
+    timestamp: 'סונכרן מהשרת',
+  },
+  {
+    fileName: 'noa_server_2_988b76d9.mjs',
+    fileType: 'server',
+    linesCount: 800,
+    detectedIssues: [
+      'פונקציית handleRamiControlCommand נקטעה בשורה 800 ללא סגירה',
+      'חסרה סגירת נתיבי Express ו-app.listen בסוף הקובץ',
+      'חסר אתחול whatsapp-web.js (clientNoa) ונתב הודעות נכנסות',
+    ],
+    appliedFixes: [
+      'שוחזרה ונסגרה handleRamiControlCommand עם מענה גיבוי מלא',
+      'הוזרקה פונקציית callSabanBackend מ-gas_connector (GET לקריאה + POST לכתיבה)',
+      'הושלמו נתיבי Express ו-app.listen ואתחול clientNoa עם הגנות הראל וקבוצות',
+    ],
+    extractedToolsCount: 8,
+    extractedKeysCount: 0,
+    duplicateKeysDetected: 0,
+    timestamp: 'סונכרן בפתיחה',
+  },
+  {
+    fileName: 'gas_connector_426e6d2e.mjs',
+    fileType: 'gas_connector',
+    linesCount: 211,
+    detectedIssues: [],
+    appliedFixes: [
+      'אוחדו 21 פעולות GET_CAPABLE_ACTIONS עם תמיכה ב-WA_TOKEN וגיבוי Worker',
+    ],
+    extractedToolsCount: 0,
+    extractedKeysCount: 0,
+    duplicateKeysDetected: 0,
+    timestamp: 'סונכרן בפתיחה',
+  },
+];
+
+function maskApiKey(key: string): string {
+  const clean = key.trim();
+  if (clean.length <= 10) return '••••••';
+  return `${clean.slice(0, 6)}••••••${clean.slice(-4)}`;
+}
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<StudioTab>('metrics');
+
+  const [env, setEnv] = useState<ParsedEnvConfig>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed.env) return { ...DEFAULT_ENV_CONFIG, ...parsed.env };
+      }
+    } catch {}
+    return DEFAULT_ENV_CONFIG;
+  });
+
+  const [tools, setTools] = useState<ServerToolDef[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed.tools) && parsed.tools.length > 0) return parsed.tools;
+      }
+    } catch {}
+    return INITIAL_TOOLS;
+  });
+
+  const [systemPrompt, setSystemPrompt] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed.systemPrompt) return parsed.systemPrompt;
+      }
+    } catch {}
+    return DEFAULT_PROMPT_V71;
+  });
+
+  const [moduleOverrides, setModuleOverrides] = useState<Record<string, string>>({});
+  const [dedupeGeminiKeys, setDedupeGeminiKeys] = useState<boolean>(true);
+  const [reports, setReports] = useState<FileDiagnosticReport[]>(INITIAL_REPORTS);
+
+  const [secretsConfigured, setSecretsConfigured] = useState({
+    gasToken: true,
+    hubToken: true,
+    workerToken: true,
+    anthropicKey: true,
+    whatsappToken: true,
+    geminiKeysCount: 3,
+  });
+
+  const [serverGeminiMetrics, setServerGeminiMetrics] = useState<GeminiKeyMetric[]>([]);
+  const [endpoints, setEndpoints] = useState<LiveConnectionEndpoint[]>([
+    { id: 'gas_primary', name: 'GAS ראשי (doGet/doPost)', target: DEFAULT_ENV_CONFIG.gasExecUrl, status: 'idle', detail: 'מוכן לבדיקה' },
+    { id: 'hub', name: 'GAS Hub (צינור כתיבה/קריאה)', target: DEFAULT_ENV_CONFIG.hubUrl, status: 'idle', detail: 'מוכן לבדיקה' },
+    { id: 'worker', name: 'Cloudflare Worker Proxy', target: DEFAULT_ENV_CONFIG.workerProxyUrl, status: 'idle', detail: 'מוכן לבדיקה' },
+    { id: 'firebase', name: 'Firebase RTDB (גיבוי סבן)', target: DEFAULT_ENV_CONFIG.firebaseRtdbUrl, status: 'idle', detail: 'מוכן לבדיקה' },
+  ]);
+  const [isFullConnecting, setIsFullConnecting] = useState(false);
+
+  const [gasActions, setGasActions] = useState<GasActionStatus[]>(INITIAL_GAS_ACTIONS);
+  const [isProbingAll, setIsProbingAll] = useState(false);
+  const [catalog, setCatalog] = useState<CatalogProduct[]>(INITIAL_CATALOG);
+  const [liveCatalogTotal, setLiveCatalogTotal] = useState<number>(INITIAL_CATALOG.length);
+  const [liveCustomersCount, setLiveCustomersCount] = useState<number>(28);
+  const [liveOrdersCount, setLiveOrdersCount] = useState<number>(3);
+  const [trucks] = useState<IturanTruck[]>(INITIAL_TRUCKS);
+  const [simRequestsCount, setSimRequestsCount] = useState(0);
+  const [simAvgLatency, setSimAvgLatency] = useState(0);
+  const [headerCopied, setHeaderCopied] = useState(false);
+
+  const [nodeVerifyState, setNodeVerifyState] = useState<{
+    status: 'idle' | 'checking' | 'valid' | 'invalid';
+    errors: Array<{ line: number; column: number; text: string }>;
+  }>({ status: 'idle', errors: [] });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ env, tools, systemPrompt }));
+    } catch {}
+  }, [env, tools, systemPrompt]);
+
+  const mapCatalogRows = useCallback((rows: Array<Record<string, unknown>>) => {
+    const mappedRows: CatalogProduct[] = rows.slice(0, 40).map((r) => {
+      const sku = String(r['מק"ט (SKU)'] || r['מק״ט (SKU)'] || r.sku || '').trim();
+      const existing = INITIAL_CATALOG.find((c) => c.sku === sku);
+      return {
+        sku,
+        name: String(r['שם מוצר רשמי (קומקס)'] || r.name || sku),
+        category: String(r['קטגוריה לוגיסטית'] || r.category || 'כללי'),
+        unit: String(r['יחידת מידה'] || r.unit || "יח'"),
+        pkg: String(r['אריזה'] || r.pkg || ''),
+        weightTon: (r['משקל בטון'] as number | string) ?? r.weightTon ?? '',
+        rules: String(r['כללי לוגיסטיקה'] || r.rules || ''),
+        keywords: String(r['סלנג ומילות מפתח לנרמול AI'] || '')
+          .split(/[,;|]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+        imageUrl: String(r['תמונה'] || existing?.imageUrl || ''),
+        youtubeUrl: String(r['סרטון יוטיוב'] || existing?.youtubeUrl || ''),
+      };
+    });
+    if (mappedRows.length > 0) setCatalog(mappedRows);
+  }, []);
+
+  const runFullConnect = useCallback(async () => {
+    setIsFullConnecting(true);
+    setEndpoints((prev) => prev.map((e) => ({ ...e, status: 'checking', detail: 'בודק חיבור...' })));
+
+    try {
+      const snapRes = await fetch('/api/connection-snapshot');
+      if (snapRes.ok) {
+        const snap = await snapRes.json();
+        if (snap.config) {
+          setEnv((prev) => ({
+            ...prev,
+            ...snap.config,
+          }));
+        }
+        if (snap.secretsConfigured) {
+          setSecretsConfigured(snap.secretsConfigured);
+        }
+      }
+
+      const fullRes = await fetch('/api/full-connect', { method: 'POST' });
+      if (fullRes.ok) {
+        const data = await fullRes.json();
+        if (Array.isArray(data.endpoints)) {
+          setEndpoints(data.endpoints);
+        }
+        if (Array.isArray(data.gasResults)) {
+          setGasActions((prev) =>
+            prev.map((act) => {
+              const found = data.gasResults.find((g: { action: string }) => g.action === act.action);
+              if (!found) return act;
+              if (found.action === 'getCatalog' && found.ok && Array.isArray(found.data?.rows)) {
+                setLiveCatalogTotal(Number(found.data?.totalRows || found.data.rows.length));
+                mapCatalogRows(found.data.rows);
+              }
+              if (found.action === 'getCustomers' && found.ok) {
+                const cLen = Number(found.data?.count ?? found.data?.customers?.length ?? 0);
+                if (cLen > 0) setLiveCustomersCount(cLen);
+              }
+              if (found.action === 'getOrders' && found.ok && Array.isArray(found.data?.orders)) {
+                setLiveOrdersCount(found.data.orders.length);
+              }
+              return {
+                ...act,
+                status: found.ok ? 'ok' : 'error',
+                latencyMs: found.latencyMs,
+                lastChecked: new Date().toLocaleTimeString('he-IL'),
+                sampleNote: found.ok ? undefined : found.error || `HTTP ${found.status}`,
+              };
+            })
+          );
+        }
+        if (Array.isArray(data.geminiKeysStatus)) {
+          setServerGeminiMetrics(
+            data.geminiKeysStatus.map(
+              (k: {
+                index: number;
+                label: string;
+                maskedKey: string;
+                rawHash: string;
+                status: GeminiKeyMetric['status'];
+                isDuplicate: boolean;
+                duplicateOfIndex?: number;
+                avgLatencyMs: number;
+                liveNote?: string;
+              }) => ({
+                ...k,
+                requestsCount: k.index === 0 ? simRequestsCount : 0,
+                quotaPercent: k.status === 'active' ? 12 : 0,
+              })
+            )
+          );
+        }
+      }
+    } catch {
+      setEndpoints((prev) =>
+        prev.map((e) => ({ ...e, status: 'error', detail: 'שגיאת תקשורת מול שרת הסטודיו' }))
+      );
+    } finally {
+      setIsFullConnecting(false);
+    }
+  }, [mapCatalogRows, simRequestsCount]);
+
+  // Run full connection automatically on startup
+  useEffect(() => {
+    runFullConnect();
+  }, [runFullConnect]);
+
+  const modules = useMemo(
+    () =>
+      buildServerModules({
+        env,
+        tools,
+        dedupeGeminiKeys,
+        moduleOverrides,
+      }),
+    [env, tools, dedupeGeminiKeys, moduleOverrides]
+  );
+
+  const fullCode = useMemo(() => assembleFullServerCode(modules), [modules]);
+  const validation = useMemo(
+    () => validateJavaScriptSyntax(fullCode, modules.length),
+    [fullCode, modules.length]
+  );
+
+  const geminiMetrics: GeminiKeyMetric[] = useMemo(() => {
+    if (env.geminiKeys.length > 0) {
+      const seen = new Map<string, number>();
+      const rawKeys = dedupeGeminiKeys ? Array.from(new Set(env.geminiKeys)) : env.geminiKeys;
+      return rawKeys.map((rawKey, idx) => {
+        const normalized = rawKey.trim();
+        const firstIdx = seen.get(normalized);
+        const isDuplicate = firstIdx !== undefined;
+        if (!isDuplicate) seen.set(normalized, idx);
+        return {
+          index: idx,
+          label: idx === 0 ? 'מפתח ראשי' : `מפתח גיבוי #${idx}`,
+          maskedKey: maskApiKey(normalized),
+          rawHash: normalized.slice(-6),
+          status: isDuplicate ? 'duplicate' : idx === 0 ? 'active' : 'standby',
+          isDuplicate,
+          duplicateOfIndex: firstIdx,
+          requestsCount: idx === 0 ? simRequestsCount : 0,
+          avgLatencyMs: idx === 0 ? simAvgLatency : 0,
+          quotaPercent: idx === 0 ? 12 : 0,
+        };
+      });
+    }
+
+    if (dedupeGeminiKeys) {
+      return serverGeminiMetrics.filter((k) => !k.isDuplicate);
+    }
+    return serverGeminiMetrics;
+  }, [env.geminiKeys, serverGeminiMetrics, dedupeGeminiKeys, simRequestsCount, simAvgLatency]);
+
+  const handleCopyFullCode = async () => {
+    await navigator.clipboard.writeText(fullCode);
+    setHeaderCopied(true);
+    setTimeout(() => setHeaderCopied(false), 2000);
+  };
+
+  const handleDownloadFullCode = () => {
+    const blob = new Blob([fullCode], { type: 'text/javascript;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'noa_server_2.mjs';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleVerifyWithNode = async () => {
+    setNodeVerifyState({ status: 'checking', errors: [] });
+    try {
+      const res = await fetch('/api/validate-syntax', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: fullCode }),
+      });
+      const data = await res.json();
+      if (data.valid) {
+        setNodeVerifyState({ status: 'valid', errors: [] });
+      } else {
+        setNodeVerifyState({ status: 'invalid', errors: data.errors || [] });
+      }
+    } catch {
+      setNodeVerifyState({
+        status: validation.valid ? 'valid' : 'invalid',
+        errors: validation.errors,
+      });
+    }
+  };
+
+  const handleProbeGasAction = async (action: string) => {
+    setGasActions((prev) =>
+      prev.map((a) => (a.action === action ? { ...a, status: 'testing', sampleNote: undefined } : a))
+    );
+
+    try {
+      const res = await fetch('/api/gas-probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          gasExecUrl: env.gasExecUrl,
+          gasToken: env.gasToken || '__SERVER_ENV__',
+          action,
+        }),
+      });
+      const data = await res.json();
+
+      if (data.ok) {
+        if (action === 'getCatalog' && Array.isArray(data.data?.rows)) {
+          mapCatalogRows(data.data.rows);
+        }
+
+        setGasActions((prev) =>
+          prev.map((a) =>
+            a.action === action
+              ? {
+                  ...a,
+                  status: 'ok',
+                  latencyMs: data.latencyMs,
+                  lastChecked: new Date().toLocaleTimeString('he-IL'),
+                }
+              : a
+          )
+        );
+      } else {
+        setGasActions((prev) =>
+          prev.map((a) =>
+            a.action === action
+              ? {
+                  ...a,
+                  status: 'error',
+                  latencyMs: data.latencyMs,
+                  sampleNote: data.error || `HTTP ${data.status}`,
+                }
+              : a
+          )
+        );
+      }
+    } catch (err) {
+      setGasActions((prev) =>
+        prev.map((a) =>
+          a.action === action
+            ? { ...a, status: 'error', sampleNote: err instanceof Error ? err.message : 'network_error' }
+            : a
+        )
+      );
+    }
+  };
+
+  const handleProbeAllGas = async () => {
+    setIsProbingAll(true);
+    const getList = gasActions.filter((a) => a.method === 'GET').map((a) => a.action);
+    await Promise.all(getList.map((act) => handleProbeGasAction(act)));
+    setIsProbingAll(false);
+  };
+
+  const handleProcessFileContent = (fileName: string, content: string): FileDiagnosticReport => {
+    const analyzed = analyzeUploadedFile(fileName, content, tools);
+    if (Object.keys(analyzed.envPatch).length > 0) {
+      setEnv((prev) => ({ ...prev, ...analyzed.envPatch }));
+    }
+    if (analyzed.promptUpdate) {
+      setSystemPrompt(analyzed.promptUpdate);
+    }
+    if (analyzed.extractedTools.length > 0) {
+      setTools((prev) => {
+        const names = new Set(prev.map((t) => t.name));
+        const additions = analyzed.extractedTools.filter((t) => !names.has(t.name));
+        return [...prev, ...additions];
+      });
+    }
+    setReports((prev) => [analyzed.report, ...prev]);
+    return analyzed.report;
+  };
+
+  const navItems: Array<{ id: StudioTab; label: string; subLabel: string; icon: React.ReactNode }> = [
+    {
+      id: 'canvas',
+      label: 'עורך קוד ובלוק קנבס',
+      subLabel: 'Server Code Canvas',
+      icon: <Code2 className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: 'simulator',
+      label: 'סימולטור שיחה חי',
+      subLabel: 'Noa Live Simulator',
+      icon: <MessageSquare className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: 'metrics',
+      label: 'חיבורים, מדדים ורמת ידע',
+      subLabel: 'Metrics & Telemetry',
+      icon: <Activity className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: 'files',
+      label: 'העלאת קבצים ו-.env',
+      subLabel: 'Files & Env Loader',
+      icon: <FolderSync className="w-4 h-4 shrink-0" />,
+    },
+  ];
+
+  const activeNavItem = navItems.find((n) => n.id === activeTab) || navItems[0];
+  const connectedEndpointsCount = endpoints.filter((e) => e.status === 'connected').length;
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col lg:flex-row">
+      <aside className="w-full lg:w-[264px] bg-white border-b lg:border-b-0 lg:border-l border-slate-200 shrink-0 flex flex-col">
+        <div className="px-5 py-5 border-b border-slate-100">
+          <div className="text-base font-bold text-slate-900 tracking-tight">
+            Noa Studio Architect
+          </div>
+          <p className="text-xs text-slate-500 mt-0.5">
+            ח. סבן חומרי בניין (1994) בע״מ
+          </p>
+        </div>
+
+        <nav className="p-3 flex lg:flex-col gap-1.5 overflow-x-auto lg:overflow-visible">
+          {navItems.map((item) => {
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-right transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isActive
+                    ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200'
+                    : 'text-slate-700 hover:bg-slate-50 border border-transparent'
+                }`}
+              >
+                <span className={isActive ? 'text-blue-600' : 'text-slate-400'}>{item.icon}</span>
+                <div className="min-w-0">
+                  <div className="text-xs leading-tight">{item.label}</div>
+                  <div className="text-[11px] text-slate-400 font-mono leading-tight mt-0.5" dir="ltr">
+                    {item.subLabel}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="hidden lg:block mt-auto p-4 border-t border-slate-100 text-xs text-slate-600 space-y-2 tabular-nums">
+          <div className="flex items-center justify-between">
+            <span className="text-slate-500">שירותים מחוברים:</span>
+            <span className="font-mono font-semibold text-emerald-700">
+              {connectedEndpointsCount}/{endpoints.length}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-slate-500">כלים מוטמעים:</span>
+            <span className="font-mono font-semibold text-slate-900">{tools.length}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-slate-500">מצב תחביר:</span>
+            <span className={validation.valid ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
+              {validation.valid ? 'Syntax OK' : 'שגיאת תחביר'}
+            </span>
+          </div>
+        </div>
+      </aside>
+
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="bg-white border-b border-slate-200 px-6 py-3.5 flex items-center justify-between gap-8">
+          <div className="text-sm font-semibold text-slate-900 whitespace-nowrap shrink-0">
+            {activeNavItem.label}
+          </div>
+
+          <div className="hidden md:flex items-center gap-4 text-xs text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
+            <span>ח. סבן חומרי בניין</span>
+            <span aria-hidden="true">/</span>
+            <span className="font-mono" dir="ltr">{activeNavItem.subLabel}</span>
+            <span aria-hidden="true">/</span>
+            <span>{validation.stats.lines} שורות</span>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCopyFullCode}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {headerCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{headerCopied ? 'הקוד הועתק!' : 'העתק קובץ שרת מלא'}</span>
+          </button>
+        </header>
+
+        <main className="flex-1 p-5 lg:p-7 max-w-[1440px] w-full mx-auto">
+          {activeTab === 'canvas' && (
+            <ServerCodeCanvas
+              modules={modules}
+              fullCode={fullCode}
+              validation={validation}
+              nodeVerifyState={nodeVerifyState}
+              tools={tools}
+              onCopyFull={handleCopyFullCode}
+              onDownloadFull={handleDownloadFullCode}
+              onVerifyWithNode={handleVerifyWithNode}
+              onUpdateModuleCode={(id, code) => {
+                setNodeVerifyState({ status: 'idle', errors: [] });
+                setModuleOverrides((p) => ({ ...p, [id]: code }));
+              }}
+              onResetModuleCode={(id) => {
+                setNodeVerifyState({ status: 'idle', errors: [] });
+                setModuleOverrides((p) => {
+                  const n = { ...p };
+                  delete n[id];
+                  return n;
+                });
+              }}
+              onSaveTool={(tool) => {
+                setNodeVerifyState({ status: 'idle', errors: [] });
+                setTools((prev) => {
+                  const idx = prev.findIndex((t) => t.id === tool.id || t.name === tool.name);
+                  if (idx >= 0) return prev.map((t, i) => (i === idx ? tool : t));
+                  return [...prev, tool];
+                });
+              }}
+              onDeleteTool={(id) => {
+                setNodeVerifyState({ status: 'idle', errors: [] });
+                setTools((prev) => prev.filter((t) => t.id !== id));
+              }}
+            />
+          )}
+
+          {activeTab === 'simulator' && (
+            <NoaLiveSimulator
+              systemPrompt={systemPrompt}
+              tools={tools}
+              catalog={catalog}
+              onRecordTelemetry={(latencyMs) => {
+                setSimRequestsCount((c) => c + 1);
+                setSimAvgLatency((prev) => (prev === 0 ? latencyMs : Math.round((prev + latencyMs) / 2)));
+              }}
+            />
+          )}
+
+          {activeTab === 'metrics' && (
+            <MetricsTelemetry
+              env={env}
+              endpoints={endpoints}
+              onRunFullConnect={runFullConnect}
+              isFullConnecting={isFullConnecting}
+              geminiMetrics={geminiMetrics}
+              dedupeGeminiKeys={dedupeGeminiKeys}
+              onToggleDedupeKeys={() => setDedupeGeminiKeys((d) => !d)}
+              gasActions={gasActions}
+              onProbeGasAction={handleProbeGasAction}
+              onProbeAllGas={handleProbeAllGas}
+              isProbingAll={isProbingAll}
+              catalog={catalog}
+              trucks={trucks}
+              agentStats={{
+                knownCustomersCount: 28,
+                knowledgeRulesCount: 14,
+                openTasksCount: 3,
+                commandMode: 'scheduled',
+                isMuted: false,
+              }}
+            />
+          )}
+
+          {activeTab === 'files' && (
+            <FilesEnvLoader
+              env={env}
+              reports={reports}
+              secretsConfigured={secretsConfigured}
+              onProcessFileContent={handleProcessFileContent}
+              onUpdateEnvField={(patch) => setEnv((prev) => ({ ...prev, ...patch }))}
+              onNavigateToCanvas={() => setActiveTab('canvas')}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+export default App;
