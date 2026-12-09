@@ -947,7 +947,7 @@ const RAMI_PHONES = (process.env.RAMI_PHONES || '')
   .map(p => p.trim().replace(/[^0-9]/g, ''))
   .filter(Boolean);
 
-const DEV_SIMULATED_CUSTOMERS = ['46772210659365', '972508861080', '0508861080', '140901368230048', '972508860896', '0508860896', '972508801080', '0508801080'];
+const DEV_SIMULATED_CUSTOMERS = ['46772210659365', '972508861080', '', '', '972508860896', '0508860896', '972508801080', '0508801080'];
 
 /**
  * 🛡️ בדיקה מקיפה האם השולח הוא ראמי (טלפון ראשי, משני, חשבון LID, ווטסאפ ווב)
@@ -2089,7 +2089,7 @@ async function handleRamiControlCommand(msg) {
         id: 'meet-' + Date.now(),
         requesterName: 'לקוח',
         phone: 'טרם נמסר',
-        chatFrom: '140901368230048@lid',
+        chatFrom: '@lid',
         meetingTimeText: 'מחר (יום רביעי, 07/10) בשעה 09:00',
         targetDateIso: '2026-10-07T09:00:00+03:00'
       };
@@ -2567,7 +2567,7 @@ function extractContactNameFromTextOrContact(text, contact, senderName, clientIn
 
 /**
  * 📱 חילוץ ואימות מספר טלפון אמיתי לוואטסאפ (פתרון מוחלט לבעיית מזהה מכשיר / LID)
- * מונע יצירת קישורי wa.me שבורים עם מזהה מכשיר (כגון wa.me/140901368230048)
+ * מונע יצירת קישורי wa.me שבורים עם מזהה מכשיר (כגון wa.me/)
  */
 async function resolveRealCustomerPhone(text, contact, msg, clientInfo, rawPhone) {
   let resolvedNumber = '';
@@ -3262,7 +3262,7 @@ let KNOWN_CLIENTS_DIRECTORY = [
     ],
     "contactPerson": "",
     "phones": [
-      "0508861080"
+      ""
     ],
     "defaultSite": "שחף 9, הוד השרון",
     "zone": "השרון",
@@ -3964,13 +3964,13 @@ function identifyClientAndProject(text, phone, senderName = '') {
     };
   }
 
-  // 1. זיהוי שולח במצב סימולציה / בדיקות ראמי ונועה (כגון 972508861080, 140901368230048 או כינוי נועה)
+  // 1. זיהוי שולח במצב סימולציה / בדיקות ראמי ונועה (כגון 972508861080,  או כינוי נועה)
   // במצב זה: מספר הטלפון והשם 'נועה' אינם מייצגים לקוח אלא סימולטור מענה לקוח לפיתוח.
   // המערכת מתייחסת ב-100% אך ורק לתוכן הטקסט (שם, רחוב, אתר, פרויקט) ומנטרלת לחלוטין את זהות השולח!
   const isSimulation = DEV_SIMULATED_CUSTOMERS.some(sim => cleanPhone.includes(sim) || sim.includes(cleanPhone)) ||
                        (senderName && senderName.includes('נועה')) ||
                        cleanPhone.includes('508861080') ||
-                       cleanPhone.includes('140901368230048');
+                       cleanPhone.includes('');
 
   for (const client of KNOWN_CLIENTS_DIRECTORY) {
     // במצב סימולציה: אסור לבצע התאמת טלפון לסימולטור
@@ -7602,7 +7602,7 @@ clientNoa.on('qr', async (qr) => {
 
 clientNoa.on('ready', async () => {
   isNoaReady = true;
-  connectedNoaPhone = clientNoa.info?.wid?.user || '0508861080';
+  connectedNoaPhone = clientNoa.info?.wid?.user || '';
   console.log(`🌸 [מופע 2 נועה מחוברת ומאזינה]: ${connectedNoaPhone} (Private Noa)`);
 });
 
@@ -8463,7 +8463,7 @@ async function transcribeVoiceNote(msg) {
 
   // יצירת כרטיס החלטה מושלם לראמי בלבד (כולל תמיכה במצב סימולציית מענה לקוח לפיתוח)!
   const cleanPhone = (effectiveSenderPhone || senderPhone || '').replace(/[^0-9]/g, '');
-  const isSim = Boolean(clientInfo?.isSimulation || cleanPhone.includes('508861080') || cleanPhone.includes('140901368230048') || cleanPhone.includes('224738609742022') || (senderName && senderName.includes('נועה')));
+  const isSim = Boolean(clientInfo?.isSimulation || cleanPhone.includes('508861080') || cleanPhone.includes('') || cleanPhone.includes('224738609742022') || (senderName && senderName.includes('נועה')));
   const cardTitle = isSim 
     ? `🧪 *סימולציית לקוח (מכשיר בדיקה: ${effectiveSenderPhone})*` 
     : `🔔 *פנייה חדשה מאת: ${effectiveSenderName}*`;
@@ -8797,7 +8797,7 @@ async function handleRamiCommand(msg) {
     // אם ראמי שלח את ההודעה לנועה, היא תעובד במופע של נועה בלבד (message) כדי למנוע כפילויות!
     const targetChat = msg.to || '';
     const cleanTarget = targetChat.replace(/[^0-9]/g, '');
-    const isSentToNoa = cleanTarget.includes('508861080') || targetChat.includes('140901368230048');
+    const isSentToNoa = cleanTarget.includes('508861080') || targetChat.includes('');
 
     if (isRamiCommand(msg.body) && !isSentToNoa) {
       console.log(`🫡 [פקודת שליטה מראמי מ-message_create ב-${clientLabel}]: "${msg.body}"`);
