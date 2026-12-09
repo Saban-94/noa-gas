@@ -947,7 +947,7 @@ const RAMI_PHONES = (process.env.RAMI_PHONES || '')
   .map(p => p.trim().replace(/[^0-9]/g, ''))
   .filter(Boolean);
 
-const DEV_SIMULATED_CUSTOMERS = ['46772210659365', '972508851080', '0508851080', '140901368230048', '972508860896', '0508860896', '972508801080', '0508801080'];
+const DEV_SIMULATED_CUSTOMERS = ['46772210659365', '972508861080', '0508861080', '140901368230048', '972508860896', '0508860896', '972508801080', '0508801080'];
 
 /**
  * 🛡️ בדיקה מקיפה האם השולח הוא ראמי (טלפון ראשי, משני, חשבון LID, ווטסאפ ווב)
@@ -1128,7 +1128,7 @@ async function handleRamiControlCommand(msg) {
       const ramiBusinessJid = '972508860896@c.us';
       const senderJid = msg.from || ramiBusinessJid;
 
-      // 🌸 מענה יחיד ומדויק מנועה (פרטי 050-8851080) ישירות אל ראמי (ללא כפילויות!)
+      // 🌸 מענה יחיד ומדויק מנועה (פרטי 050-8861080) ישירות אל ראמי (ללא כפילויות!)
       if (isNoaReady && clientNoa) {
         // שליחה יחידה בלבד לצ'אט של ראמי (LID או JID) ללא שליחה כפולה
         await clientNoa.sendMessage(senderJid, replyText);
@@ -1463,7 +1463,7 @@ async function handleRamiControlCommand(msg) {
   if (textNorm.includes('פרוטוקול ורד') || textNorm.includes('פרוטוקול וורד') || 
       (textNorm.includes('תזכרי') && (textNorm.includes('ורד') || textNorm.includes('וורד')))) {
     const protocolVered = `פרוטוקול ורד אידלסון (050-6662300) — פיקוח והיכרות אישית:
-1. מעמד והיכרות: ורד היא הנהלה בכירה ומפקחת על תעודות המשלוח וסגירת מעגל האספקה והחיוב. נועה מנהלת איתה שיחה חמה, מכבדת ושירותית ישירות מהמספר הפרטי (050-8851080), ומפרגנת לבנה עידן — שחקן כדורסל מוכשר 🏀.
+1. מעמד והיכרות: ורד היא הנהלה בכירה ומפקחת על תעודות המשלוח וסגירת מעגל האספקה והחיוב. נועה מנהלת איתה שיחה חמה, מכבדת ושירותית ישירות מהמספר הפרטי (050-8861080), ומפרגנת לבנה עידן — שחקן כדורסל מוכשר 🏀.
 2. סגנון שיחה: פינג-פונג תמציתי ומקצועי (משפט-שניים מודגשים ומעוצבים, בלי חפירות ומריחות).
 3. דרישת דוחות גליה: ורד שולחת בקשת דוח חסר לפי תאריך (למשל: "חסר לי דוח של 07/10/2026").
 4. פקודת משימה ונדנוד לראמי: נועה פותחת מיידית כרטיס פקודת משימה רשמי לראמי (#VERED-XXXX) עם נדנוד קבוע כל שעה עד שראמי מאתר במייל של גליה (galya@saban94.co.il), מדפיס בסניף 4 החרש 10, בודק מול חכמת, חותם בחותמת אישית ("נבדק ואושר ע"י ראמי" ✍️) ומוסר פיזית לשולחן של לינה להפקת חשבוניות וסגירה מול הראל.
@@ -3262,7 +3262,7 @@ let KNOWN_CLIENTS_DIRECTORY = [
     ],
     "contactPerson": "",
     "phones": [
-      "0508851080"
+      "0508861080"
     ],
     "defaultSite": "שחף 9, הוד השרון",
     "zone": "השרון",
@@ -3964,12 +3964,12 @@ function identifyClientAndProject(text, phone, senderName = '') {
     };
   }
 
-  // 1. זיהוי שולח במצב סימולציה / בדיקות ראמי ונועה (כגון 972508851080, 140901368230048 או כינוי נועה)
+  // 1. זיהוי שולח במצב סימולציה / בדיקות ראמי ונועה (כגון 972508861080, 140901368230048 או כינוי נועה)
   // במצב זה: מספר הטלפון והשם 'נועה' אינם מייצגים לקוח אלא סימולטור מענה לקוח לפיתוח.
   // המערכת מתייחסת ב-100% אך ורק לתוכן הטקסט (שם, רחוב, אתר, פרויקט) ומנטרלת לחלוטין את זהות השולח!
   const isSimulation = DEV_SIMULATED_CUSTOMERS.some(sim => cleanPhone.includes(sim) || sim.includes(cleanPhone)) ||
                        (senderName && senderName.includes('נועה')) ||
-                       cleanPhone.includes('508851080') ||
+                       cleanPhone.includes('508861080') ||
                        cleanPhone.includes('140901368230048');
 
   for (const client of KNOWN_CLIENTS_DIRECTORY) {
@@ -6955,11 +6955,11 @@ async function notifyRami(alertText) {
   const ramiTargetJid = '972508860896@c.us';
   const secondaryTargetJid = '972508801080@c.us';
 
-  // 1. עדיפות עליונה: שיגור ישיר ממופע נועה (050-8851080) אל ראמי (050-8860896)!
+  // 1. עדיפות עליונה: שיגור ישיר ממופע נועה (050-8861080) אל ראמי (050-8860896)!
   if (isNoaReady && clientNoa) {
     try {
       await clientNoa.sendMessage(ramiTargetJid, alertText);
-      console.log(`✅ [notifyRami] שוגר בהצלחה מנועה (050-8851080) אל ראמי (${ramiTargetJid})!`);
+      console.log(`✅ [notifyRami] שוגר בהצלחה מנועה (050-8861080) אל ראמי (${ramiTargetJid})!`);
       try { await clientNoa.sendMessage(secondaryTargetJid, alertText); } catch {}
       return;
     } catch (err) {
@@ -7587,12 +7587,12 @@ clientRami.on('disconnected', (reason) => {
 });
 
 // ==========================================
-// 📡 מאזיני חיבור ו-QR: מופע 2 נועה (Private 050-8851080)
+// 📡 מאזיני חיבור ו-QR: מופע 2 נועה (Private 050-8861080)
 // ==========================================
 clientNoa.on('qr', async (qr) => {
   latestQrCodeNoa = qr;
   isNoaReady = false;
-  console.log('\n🌸 [QR נועה - Private 050-8851080] סרוק מוואטסאפ פרטי:');
+  console.log('\n🌸 [QR נועה - Private 050-8861080] סרוק מוואטסאפ פרטי:');
   try {
     latestQrDataUrlNoa = await QRCode.toDataURL(qr);
   } catch (e) {}
@@ -7602,7 +7602,7 @@ clientNoa.on('qr', async (qr) => {
 
 clientNoa.on('ready', async () => {
   isNoaReady = true;
-  connectedNoaPhone = clientNoa.info?.wid?.user || '0508851080';
+  connectedNoaPhone = clientNoa.info?.wid?.user || '0508861080';
   console.log(`🌸 [מופע 2 נועה מחוברת ומאזינה]: ${connectedNoaPhone} (Private Noa)`);
 });
 
@@ -8017,7 +8017,7 @@ async function transcribeVoiceNote(msg) {
 `אעדכן אותך כאן מיד בכל התפתחות. תמיד לשירותך! 🌸`;
     }
 
-    // מענה ישיר ומיידי לורד בשיחה הפרטית (ממופע נועה 050-8851080)
+    // מענה ישיר ומיידי לורד בשיחה הפרטית (ממופע נועה 050-8861080)
     if (!isGroup) {
       try {
         registerNoaOutgoingMessage(veredReply);
@@ -8025,7 +8025,7 @@ async function transcribeVoiceNote(msg) {
         if (isNoaReady && clientNoa) {
           await clientNoa.sendMessage(msg.from, veredReply);
           sentToVered = true;
-          console.log(`✅ [מענה נמסר לורד ממופע נועה 050-8851080]: "${veredReply.slice(0, 70)}..."`);
+          console.log(`✅ [מענה נמסר לורד ממופע נועה 050-8861080]: "${veredReply.slice(0, 70)}..."`);
         }
         if (!sentToVered && clientRami) {
           await clientRami.sendMessage(msg.from, veredReply);
@@ -8044,7 +8044,7 @@ async function transcribeVoiceNote(msg) {
 `⏰ *תדירות נדנוד:* שעתית (כל 60 דקות עד לסיום המשימה)\n` +
 `💬 *הודעת ורד:* "${effectiveText}"\n` +
 `───────────────────────────────────────\n` +
-`🤖 *נועה השיבה לורד בפרטי (050-8851080 ❯ 050-6662300):*\n` +
+`🤖 *נועה השיבה לורד בפרטי (050-8861080 ❯ 050-6662300):*\n` +
 `"${veredReply}"\n\n` +
 `🔍 *שלבי ביצוע נדרשים מראמי:*\n` +
 `1. לאתר את הסריקה במייל של גליה (${targetDateForAlert}).\n` +
@@ -8463,7 +8463,7 @@ async function transcribeVoiceNote(msg) {
 
   // יצירת כרטיס החלטה מושלם לראמי בלבד (כולל תמיכה במצב סימולציית מענה לקוח לפיתוח)!
   const cleanPhone = (effectiveSenderPhone || senderPhone || '').replace(/[^0-9]/g, '');
-  const isSim = Boolean(clientInfo?.isSimulation || cleanPhone.includes('508851080') || cleanPhone.includes('140901368230048') || cleanPhone.includes('224738609742022') || (senderName && senderName.includes('נועה')));
+  const isSim = Boolean(clientInfo?.isSimulation || cleanPhone.includes('508861080') || cleanPhone.includes('140901368230048') || cleanPhone.includes('224738609742022') || (senderName && senderName.includes('נועה')));
   const cardTitle = isSim 
     ? `🧪 *סימולציית לקוח (מכשיר בדיקה: ${effectiveSenderPhone})*` 
     : `🔔 *פנייה חדשה מאת: ${effectiveSenderName}*`;
@@ -8762,7 +8762,7 @@ async function handleRamiCommand(msg) {
 // חיבור מאזיני הודעות לשני המופעים במקביל
 [clientRami, clientNoa].forEach((cl, idx) => {
   const clientPrefix = idx === 0 ? 'rami' : 'noa';
-  const clientLabel = idx === 0 ? 'ראמי (ביזנס 050-8860896)' : 'נועה (פרטי 050-8851080)';
+  const clientLabel = idx === 0 ? 'ראמי (ביזנס 050-8860896)' : 'נועה (פרטי 050-8861080)';
   
   cl.on('message', async (msg) => {
     if (!msg || !msg.body || msg.isStatus || (msg.from && (msg.from.includes('@newsletter') || msg.from.includes('@broadcast')))) return;
@@ -8797,7 +8797,7 @@ async function handleRamiCommand(msg) {
     // אם ראמי שלח את ההודעה לנועה, היא תעובד במופע של נועה בלבד (message) כדי למנוע כפילויות!
     const targetChat = msg.to || '';
     const cleanTarget = targetChat.replace(/[^0-9]/g, '');
-    const isSentToNoa = cleanTarget.includes('508851080') || targetChat.includes('140901368230048');
+    const isSentToNoa = cleanTarget.includes('508861080') || targetChat.includes('140901368230048');
 
     if (isRamiCommand(msg.body) && !isSentToNoa) {
       console.log(`🫡 [פקודת שליטה מראמי מ-message_create ב-${clientLabel}]: "${msg.body}"`);
@@ -8808,7 +8808,7 @@ async function handleRamiCommand(msg) {
     if (isMessageAlreadyProcessed(msg, clientPrefix + '_out')) return;
 
     const selfWid = cl.info?.wid?._serialized || '';
-    const isSelfChat = targetChat === selfWid || cleanTarget.includes('508860896') || cleanTarget.includes('508851080');
+    const isSelfChat = targetChat === selfWid || cleanTarget.includes('508860896') || cleanTarget.includes('508861080');
 
     if (!isSelfChat && !targetChat.includes('@g.us')) {
       setChatMute(targetChat, 2 * 60 * 60 * 1000);
@@ -8856,7 +8856,7 @@ app.get('/qr', requireApiAuth, (_req, res) => {
     <!-- Box 2: Noa Personal -->
     <div class="card">
       <span class="badge ${isNoaReady ? 'green' : 'yellow'}">
-        ● ${isNoaReady ? 'מחוברת (050-8851080)' : 'ממתינה לסריקה מוואטסאפ פרטי'}
+        ● ${isNoaReady ? 'מחוברת (050-8861080)' : 'ממתינה לסריקה מוואטסאפ פרטי'}
       </span>
       <h2>🌸 נועה (WhatsApp פרטי)</h2>
       <p style="color:#94a3b8; font-size:14px; margin-bottom:16px;">+972 50-886-1080 | מענה פרטי, ורד ואירועים</p>
@@ -9360,6 +9360,6 @@ app.listen(PORT, async () => {
   console.log('⏳ מאתחל מופע 1: ראמי (WhatsApp Business 050-8860896)...');
   clientRami.initialize().catch(err => console.error('❌ שגיאת אתחול מופע ראמי:', err.message));
 
-  console.log('⏳ מאתחל מופע 2: נועה (WhatsApp פרטי 050-8851080)...');
+  console.log('⏳ מאתחל מופע 2: נועה (WhatsApp פרטי 050-8861080)...');
   clientNoa.initialize().catch(err => console.error('❌ שגיאת אתחול מופע נועה:', err.message));
 });
