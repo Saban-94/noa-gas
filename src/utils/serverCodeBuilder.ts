@@ -912,6 +912,51 @@ function registerNoaOutgoingMessage(text) {
   setTimeout(() => recentOutgoingTexts.delete(sig), 15000);
 }
 
+const takeoverChatModes = new Map();
+let cloudHotReloadRevision = 0;
+
+async function syncWhatsAppMessageToFirebase(chatId, messageObj) {
+  if (!FIREBASE_RTDB_URL || !chatId) return;
+  try {
+    const safeKey = String(chatId).replace(/[.#$\\[\\]]/g, '_');
+    const msgId = messageObj.id || ('msg_' + Date.now());
+    const base = FIREBASE_RTDB_URL.replace(/\\/$/, '');
+    await fetch(\`\${base}/messages/\${safeKey}/\${msgId}.json\`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(messageObj)
+    }).catch(() => {});
+  } catch (_) {}
+}
+
+function isChatTakeoverActive(chatId) {
+  const mode = takeoverChatModes.get(chatId);
+  return mode === 'takeover' || mode === 'readonly';
+}
+
+function startCloudHotReloadPoller() {
+  const hotReloadUrl = process.env.NOA_STUDIO_HOT_RELOAD_URL || '';
+  if (!hotReloadUrl) return;
+  setInterval(async () => {
+    try {
+      const res = await fetch(hotReloadUrl);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.ok && data.revision > cloudHotReloadRevision) {
+        cloudHotReloadRevision = data.revision;
+        if (data.cloudConfig && data.cloudConfig.systemPrompt) {
+          noaSystemPrompt = data.cloudConfig.systemPrompt;
+        }
+        takeoverChatModes.clear();
+        for (const item of (data.takeoverChats || [])) {
+          takeoverChatModes.set(item.chatId, item.workMode);
+        }
+        console.log(\`🔄 Hot Reload #\${cloudHotReloadRevision} הוחל מהענן ללא אתחול\`);
+      }
+    } catch (_) {}
+  }, 8000);
+}
+
 async function sendAsNoa(jid, text) {
   if (String(jid || '').includes('@g.us')) {
     console.log('🔇 [חסימת קבוצה הרמטית]: נמנע מענה בקבוצה ' + jid);
@@ -921,10 +966,20 @@ async function sendAsNoa(jid, text) {
     console.log('🛑 [חסימת הראל]: נמנע מענה להראל');
     return null;
   }
+  if (isChatTakeoverActive(jid)) {
+    console.log('✋ [מצב השתלטות ראמי]: נועה מושהית בשיחה ' + jid);
+    return null;
+  }
   registerNoaOutgoingMessage(text);
   const activeClient = (typeof isNoaReady !== 'undefined' && isNoaReady && clientNoa) ? clientNoa : clientRami;
   if (!activeClient) throw new Error('אין מופע WhatsApp מחובר');
-  return activeClient.sendMessage(jid, text, { sendSeen: false });
+  const sent = await activeClient.sendMessage(jid, text, { sendSeen: false });
+  syncWhatsAppMessageToFirebase(jid, {
+    id: 'noa_' + Date.now(),
+    text,
+    meta: { sender: 'נועה AI', role: 'noa', timestamp: nowIL().hm, readStatus: 'sent', acked: false, source: 'נועה AI', chatType: 'private' }
+  }).catch(() => {});
+  return sent;
 }
 
 async function notifyRami(text) {
@@ -940,13 +995,32 @@ async function broadcastToDispatchGroup(text) {
 }
 
 async function handleCustomerAgentMessage(msg) {
+  const phone = normPhoneForApi((msg.from || '').replace(/@(c\\.us|lid|g\\.us)/g, ''));
+  const text = String(msg.body || '').trim();
+  if (!text) return;
+
+  syncWhatsAppMessageToFirebase(msg.from, {
+    id: 'in_' + Date.now(),
+    text,
+    meta: {
+      sender: phone,
+      role: 'customer',
+      timestamp: nowIL().hm,
+      readStatus: 'delivered',
+      acked: false,
+      source: String(msg.from || '').includes('@g.us') ? 'קבוצת סידור' : 'WhatsApp נכנס',
+      chatType: String(msg.from || '').includes('@g.us') ? 'dispatch_group' : 'private'
+    }
+  }).catch(() => {});
+
   if (String(msg.from || '').includes('@g.us')) {
     console.log('🔇 [חסימת קבוצה]: נועה מאזינה בשקט בקבוצה ' + msg.from);
     return;
   }
-  const phone = normPhoneForApi((msg.from || '').replace(/@(c\\.us|lid|g\\.us)/g, ''));
-  const text = String(msg.body || '').trim();
-  if (!text) return;
+  if (isChatTakeoverActive(msg.from)) {
+    console.log('✋ [מצב השתלטות פעיל]: ממתין לטיפול ידני של ראמי עבור ' + msg.from);
+    return;
+  }
 
   if (isChameleonSimulator(phone)) {
     const simReply = handleChameleonControl(phone, text);
@@ -1231,8 +1305,24 @@ function initWhatsAppClients() {
   });
 }
 
+app.post('/api/hot-reload-apply', (req, res) => {
+  const { systemPrompt: nextPrompt, takeoverChats } = req.body || {};
+  if (typeof nextPrompt === 'string' && nextPrompt.trim()) {
+    noaSystemPrompt = nextPrompt;
+  }
+  if (Array.isArray(takeoverChats)) {
+    takeoverChatModes.clear();
+    for (const item of takeoverChats) {
+      if (item && item.chatId) takeoverChatModes.set(item.chatId, item.workMode);
+    }
+  }
+  cloudHotReloadRevision += 1;
+  return res.json({ ok: true, revision: cloudHotReloadRevision });
+});
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(\`🚀 שרת נועה AI מאוחד פעיל על פורט \${PORT}\`);
+  startCloudHotReloadPoller();
   if (process.env.DISABLE_WHATSAPP_BOOT !== 'true') {
     initWhatsAppClients();
   }

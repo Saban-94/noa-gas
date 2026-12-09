@@ -2,21 +2,26 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Check,
-  Code2,
+  CloudCog,
   Copy,
   FolderSync,
   MessageSquare,
+  Radio,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   DEFAULT_ENV_CONFIG,
   DEFAULT_PROMPT_V71,
+  INITIAL_BEHAVIOR_RULES,
   INITIAL_CATALOG,
   INITIAL_GAS_ACTIONS,
   INITIAL_TOOLS,
   INITIAL_TRUCKS,
+  OPERATOR_PROFILES,
 } from './data/initialServerData';
-import {
+import type {
   AutoRepairResult,
+  BehaviorRuleDef,
   CatalogProduct,
   CodeModuleBlock,
   FileDiagnosticReport,
@@ -24,6 +29,8 @@ import {
   GeminiKeyMetric,
   IturanTruck,
   LiveConnectionEndpoint,
+  OperatorRole,
+  ParallelInterventionRule,
   ParsedEnvConfig,
   ServerToolDef,
   StudioTab,
@@ -36,9 +43,10 @@ import {
 import { autoRepairServerCode } from './utils/autoRepairEngine';
 import { validateJavaScriptSyntax } from './utils/syntaxValidator';
 import { analyzeUploadedFile } from './utils/fileAnalyzer';
-import { ServerCodeCanvas } from './components/ServerCodeCanvas';
-import { NoaLiveSimulator } from './components/NoaLiveSimulator';
-import { MetricsTelemetry } from './components/MetricsTelemetry';
+import { useFirebaseRealtimeLayer } from './services/firebaseRealtimeLayer';
+import { WhatsAppLiveCanvas } from './components/WhatsAppLiveCanvas';
+import { CloudEditorAndToolsStudio } from './components/CloudEditorAndToolsStudio';
+import { AdminCommandDashboard } from './components/AdminCommandDashboard';
 import { FilesEnvLoader } from './components/FilesEnvLoader';
 
 const STORAGE_KEY = 'noa_studio_architect_state_v2';
@@ -73,10 +81,10 @@ const INITIAL_REPORTS: FileDiagnosticReport[] = [
     ],
     appliedFixes: [
       'שוחזרה ונסגרה handleRamiControlCommand עם מענה גיבוי מלא',
-      'הוזרקה פונקציית callSabanBackend מ-gas_connector (GET לקריאה + POST לכתיבה)',
+      'הוטמע סנכרון Firebase RTDB + Hot Reload + בקרת השתלטות לכל צ׳אט',
       'הושלמו נתיבי Express ו-app.listen ואתחול clientNoa עם הגנות הראל וקבוצות',
     ],
-    extractedToolsCount: 8,
+    extractedToolsCount: 10,
     extractedKeysCount: 0,
     duplicateKeysDetected: 0,
     timestamp: 'סונכרן בפתיחה',
@@ -87,7 +95,7 @@ const INITIAL_REPORTS: FileDiagnosticReport[] = [
     linesCount: 211,
     detectedIssues: [],
     appliedFixes: [
-      'אוחדו 21 פעולות GET_CAPABLE_ACTIONS עם תמיכה ב-WA_TOKEN וגיבוי Worker',
+      'אוחדו 20+ פעולות GET_CAPABLE_ACTIONS עם תמיכה ב-WA_TOKEN וגיבוי Worker',
     ],
     extractedToolsCount: 0,
     extractedKeysCount: 0,
@@ -103,7 +111,13 @@ function maskApiKey(key: string): string {
 }
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<StudioTab>('canvas');
+  const [activeTab, setActiveTab] = useState<StudioTab>('whatsapp');
+  const [operatorRole, setOperatorRole] = useState<OperatorRole>('rami');
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+
+  const operator = OPERATOR_PROFILES[operatorRole];
+
+  const realtime = useFirebaseRealtimeLayer(operator, soundEnabled);
 
   const [env, setEnv] = useState<ParsedEnvConfig>(() => {
     try {
@@ -116,27 +130,34 @@ export function App() {
     return DEFAULT_ENV_CONFIG;
   });
 
-  const [tools, setTools] = useState<ServerToolDef[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed.tools) && parsed.tools.length > 0) return parsed.tools;
-      }
-    } catch {}
-    return INITIAL_TOOLS;
-  });
+  const [tools, setTools] = useState<ServerToolDef[]>(INITIAL_TOOLS);
+  const [behaviorRules, setBehaviorRules] = useState<BehaviorRuleDef[]>(INITIAL_BEHAVIOR_RULES);
+  const [systemPrompt, setSystemPrompt] = useState<string>(DEFAULT_PROMPT_V71);
+  const [hotReloadEnabled, setHotReloadEnabled] = useState<boolean>(true);
+  const [defaultParallelRule, setDefaultParallelRule] =
+    useState<ParallelInterventionRule>('silent_when_rami_writes');
 
-  const [systemPrompt, setSystemPrompt] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed.systemPrompt) return parsed.systemPrompt;
+  // Keep editable cloud studio draft synchronized whenever server cloudConfig updates (including Rollback / initial sync)
+  useEffect(() => {
+    if (realtime.cloudConfig) {
+      if (Array.isArray(realtime.cloudConfig.tools) && realtime.cloudConfig.tools.length > 0) {
+        setTools(realtime.cloudConfig.tools);
       }
-    } catch {}
-    return DEFAULT_PROMPT_V71;
-  });
+      if (
+        Array.isArray(realtime.cloudConfig.behaviorRules) &&
+        realtime.cloudConfig.behaviorRules.length > 0
+      ) {
+        setBehaviorRules(realtime.cloudConfig.behaviorRules);
+      }
+      if (realtime.cloudConfig.systemPrompt) {
+        setSystemPrompt(realtime.cloudConfig.systemPrompt);
+      }
+      setHotReloadEnabled(Boolean(realtime.cloudConfig.hotReloadEnabled));
+      if (realtime.cloudConfig.defaultParallelRule) {
+        setDefaultParallelRule(realtime.cloudConfig.defaultParallelRule);
+      }
+    }
+  }, [realtime.cloudConfig]);
 
   const [moduleOverrides, setModuleOverrides] = useState<Record<string, string>>({});
   const [loadedServerFile, setLoadedServerFile] = useState<{
@@ -159,19 +180,40 @@ export function App() {
 
   const [serverGeminiMetrics, setServerGeminiMetrics] = useState<GeminiKeyMetric[]>([]);
   const [endpoints, setEndpoints] = useState<LiveConnectionEndpoint[]>([
-    { id: 'gas_primary', name: 'GAS ראשי (doGet/doPost)', target: DEFAULT_ENV_CONFIG.gasExecUrl, status: 'idle', detail: 'מוכן לבדיקה' },
-    { id: 'hub', name: 'GAS Hub (צינור כתיבה/קריאה)', target: DEFAULT_ENV_CONFIG.hubUrl, status: 'idle', detail: 'מוכן לבדיקה' },
-    { id: 'worker', name: 'Cloudflare Worker Proxy', target: DEFAULT_ENV_CONFIG.workerProxyUrl, status: 'idle', detail: 'מוכן לבדיקה' },
-    { id: 'firebase', name: 'Firebase RTDB (גיבוי סבן)', target: DEFAULT_ENV_CONFIG.firebaseRtdbUrl, status: 'idle', detail: 'מוכן לבדיקה' },
+    {
+      id: 'gas_primary',
+      name: 'GAS ראשי (doGet/doPost)',
+      target: DEFAULT_ENV_CONFIG.gasExecUrl,
+      status: 'idle',
+      detail: 'מוכן לבדיקה',
+    },
+    {
+      id: 'hub',
+      name: 'GAS Hub (צינור כתיבה/קריאה)',
+      target: DEFAULT_ENV_CONFIG.hubUrl,
+      status: 'idle',
+      detail: 'מוכן לבדיקה',
+    },
+    {
+      id: 'worker',
+      name: 'Cloudflare Worker Proxy',
+      target: DEFAULT_ENV_CONFIG.workerProxyUrl,
+      status: 'idle',
+      detail: 'מוכן לבדיקה',
+    },
+    {
+      id: 'firebase',
+      name: 'Firebase RTDB (גיבוי סבן)',
+      target: DEFAULT_ENV_CONFIG.firebaseRtdbUrl,
+      status: 'idle',
+      detail: 'מוכן לבדיקה',
+    },
   ]);
   const [isFullConnecting, setIsFullConnecting] = useState(false);
 
   const [gasActions, setGasActions] = useState<GasActionStatus[]>(INITIAL_GAS_ACTIONS);
   const [isProbingAll, setIsProbingAll] = useState(false);
   const [catalog, setCatalog] = useState<CatalogProduct[]>(INITIAL_CATALOG);
-  const [liveCatalogTotal, setLiveCatalogTotal] = useState<number>(INITIAL_CATALOG.length);
-  const [liveCustomersCount, setLiveCustomersCount] = useState<number>(28);
-  const [liveOrdersCount, setLiveOrdersCount] = useState<number>(3);
   const [trucks] = useState<IturanTruck[]>(INITIAL_TRUCKS);
   const [simRequestsCount, setSimRequestsCount] = useState(0);
   const [simAvgLatency, setSimAvgLatency] = useState(0);
@@ -184,9 +226,9 @@ export function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ env, tools, systemPrompt }));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ env }));
     } catch {}
-  }, [env, tools, systemPrompt]);
+  }, [env]);
 
   const mapCatalogRows = useCallback((rows: Array<Record<string, unknown>>) => {
     const mappedRows: CatalogProduct[] = rows.slice(0, 40).map((r) => {
@@ -242,15 +284,7 @@ export function App() {
               const found = data.gasResults.find((g: { action: string }) => g.action === act.action);
               if (!found) return act;
               if (found.action === 'getCatalog' && found.ok && Array.isArray(found.data?.rows)) {
-                setLiveCatalogTotal(Number(found.data?.totalRows || found.data.rows.length));
                 mapCatalogRows(found.data.rows);
-              }
-              if (found.action === 'getCustomers' && found.ok) {
-                const cLen = Number(found.data?.count ?? found.data?.customers?.length ?? 0);
-                if (cLen > 0) setLiveCustomersCount(cLen);
-              }
-              if (found.action === 'getOrders' && found.ok && Array.isArray(found.data?.orders)) {
-                setLiveOrdersCount(found.data.orders.length);
               }
               return {
                 ...act,
@@ -293,7 +327,6 @@ export function App() {
     }
   }, [mapCatalogRows, simRequestsCount]);
 
-  // Run full connection automatically on startup
   useEffect(() => {
     runFullConnect();
   }, [runFullConnect]);
@@ -339,10 +372,7 @@ export function App() {
   const autoRepair: AutoRepairResult = useMemo(() => {
     if (!loadedServerFile) return liveRepairPass;
 
-    const combinedRepairs = [
-      ...loadedServerFile.initialRepair.repairs,
-      ...liveRepairPass.repairs,
-    ];
+    const combinedRepairs = [...loadedServerFile.initialRepair.repairs, ...liveRepairPass.repairs];
     return {
       originalCode: loadedServerFile.initialRepair.originalCode,
       repairedCode: liveRepairPass.repairedCode,
@@ -396,27 +426,34 @@ export function App() {
     return serverGeminiMetrics;
   }, [env.geminiKeys, serverGeminiMetrics, dedupeGeminiKeys, simRequestsCount, simAvgLatency]);
 
-  const verifyCodeWithServer = useCallback(async (codeToVerify: string, fallbackValid: boolean, fallbackErrors: Array<{ line: number; column: number; text: string }>) => {
-    setNodeVerifyState({ status: 'checking', errors: [] });
-    try {
-      const res = await fetch('/api/validate-syntax', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: codeToVerify }),
-      });
-      const data = await res.json();
-      if (data.valid) {
-        setNodeVerifyState({ status: 'valid', errors: [] });
-      } else {
-        setNodeVerifyState({ status: 'invalid', errors: data.errors || [] });
+  const verifyCodeWithServer = useCallback(
+    async (
+      codeToVerify: string,
+      fallbackValid: boolean,
+      fallbackErrors: Array<{ line: number; column: number; text: string }>
+    ) => {
+      setNodeVerifyState({ status: 'checking', errors: [] });
+      try {
+        const res = await fetch('/api/validate-syntax', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: codeToVerify }),
+        });
+        const data = await res.json();
+        if (data.valid) {
+          setNodeVerifyState({ status: 'valid', errors: [] });
+        } else {
+          setNodeVerifyState({ status: 'invalid', errors: data.errors || [] });
+        }
+      } catch {
+        setNodeVerifyState({
+          status: fallbackValid ? 'valid' : 'invalid',
+          errors: fallbackErrors,
+        });
       }
-    } catch {
-      setNodeVerifyState({
-        status: fallbackValid ? 'valid' : 'invalid',
-        errors: fallbackErrors,
-      });
-    }
-  }, []);
+    },
+    []
+  );
 
   const handleCopyFullCode = async () => {
     await navigator.clipboard.writeText(fullCode);
@@ -440,9 +477,13 @@ export function App() {
           blockOverrides: {},
         });
       } else {
-        // Bake repair closers cleanly into the final block if user edited a module and broke syntax
         const lastMod = modules[modules.length - 1];
-        if (lastMod && cleanRes.repairedCode.startsWith(rawAssembledCode.slice(0, Math.max(0, rawAssembledCode.length - 10)))) {
+        if (
+          lastMod &&
+          cleanRes.repairedCode.startsWith(
+            rawAssembledCode.slice(0, Math.max(0, rawAssembledCode.length - 10))
+          )
+        ) {
           const addedTail = cleanRes.repairedCode.slice(rawAssembledCode.length);
           if (addedTail) {
             setModuleOverrides((prev) => ({
@@ -457,11 +498,7 @@ export function App() {
     await navigator.clipboard.writeText(cleanRes.repairedCode);
     setHeaderCopied(true);
     setTimeout(() => setHeaderCopied(false), 2000);
-    verifyCodeWithServer(
-      cleanRes.repairedCode,
-      validation.valid,
-      validation.errors
-    );
+    verifyCodeWithServer(cleanRes.repairedCode, validation.valid, validation.errors);
   };
 
   const handleDownloadFullCode = () => {
@@ -594,28 +631,37 @@ export function App() {
     return analyzed.report;
   };
 
-  const navItems: Array<{ id: StudioTab; label: string; subLabel: string; icon: React.ReactNode }> = [
+  const unreadTotal = realtime.chats.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
+
+  const navItems: Array<{
+    id: StudioTab;
+    label: string;
+    subLabel: string;
+    icon: React.ReactNode;
+    badge?: number;
+  }> = [
     {
-      id: 'canvas',
-      label: 'עורך קוד ובלוק קנבס',
-      subLabel: 'Server Code Canvas',
-      icon: <Code2 className="w-4 h-4 shrink-0" />,
-    },
-    {
-      id: 'simulator',
-      label: 'סימולטור שיחה חי',
-      subLabel: 'Noa Live Simulator',
+      id: 'whatsapp',
+      label: 'מרכז WhatsApp וסימולטור חי',
+      subLabel: 'WhatsAppLiveCanvas',
       icon: <MessageSquare className="w-4 h-4 shrink-0" />,
+      badge: unreadTotal > 0 ? unreadTotal : undefined,
     },
     {
-      id: 'metrics',
-      label: 'חיבורים, מדדים ורמת ידע',
-      subLabel: 'Metrics & Telemetry',
+      id: 'cloud_studio',
+      label: 'עריכת ענן, כלים וקוד שרת',
+      subLabel: 'CloudEditorAndToolsStudio',
+      icon: <CloudCog className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: 'admin',
+      label: 'מרכז שליטה, מדדים והרשאות',
+      subLabel: 'AdminCommandDashboard',
       icon: <Activity className="w-4 h-4 shrink-0" />,
     },
     {
       id: 'files',
-      label: 'העלאת קבצים ו-.env',
+      label: 'טעינת קבצים ו-.env',
       subLabel: 'Files & Env Loader',
       icon: <FolderSync className="w-4 h-4 shrink-0" />,
     },
@@ -626,13 +672,13 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col lg:flex-row">
-      <aside className="w-full lg:w-[264px] bg-white border-b lg:border-b-0 lg:border-l border-slate-200 shrink-0 flex flex-col">
+      <aside className="w-full lg:w-[272px] bg-white border-b lg:border-b-0 lg:border-l border-slate-200 shrink-0 flex flex-col">
         <div className="px-5 py-5 border-b border-slate-100">
           <div className="text-base font-bold text-slate-900 tracking-tight">
-            Noa Studio Architect
+            Noa Gas — Canvas Architect v2
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            ח. סבן חומרי בניין (1994) בע״מ
+            ח. סבן חומרי בניין · מרכז שליטה וזמן אמת
           </p>
         </div>
 
@@ -644,25 +690,53 @@ export function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-right transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg text-right transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   isActive
                     ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200'
                     : 'text-slate-700 hover:bg-slate-50 border border-transparent'
                 }`}
               >
-                <span className={isActive ? 'text-blue-600' : 'text-slate-400'}>{item.icon}</span>
-                <div className="min-w-0">
-                  <div className="text-xs leading-tight">{item.label}</div>
-                  <div className="text-[11px] text-slate-400 font-mono leading-tight mt-0.5" dir="ltr">
-                    {item.subLabel}
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className={isActive ? 'text-blue-600' : 'text-slate-400'}>{item.icon}</span>
+                  <div className="min-w-0">
+                    <div className="text-xs leading-tight">{item.label}</div>
+                    <div className="text-[11px] text-slate-400 font-mono leading-tight mt-0.5" dir="ltr">
+                      {item.subLabel}
+                    </div>
                   </div>
                 </div>
+                {item.badge !== undefined && (
+                  <span className="px-1.5 py-0.5 text-[10px] font-bold bg-emerald-600 text-white rounded-md tabular-nums">
+                    {item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
         </nav>
 
-        <div className="hidden lg:block mt-auto p-4 border-t border-slate-100 text-xs text-slate-600 space-y-2 tabular-nums">
+        <div className="hidden lg:block mt-auto p-4 border-t border-slate-100 text-xs text-slate-600 space-y-2.5 tabular-nums">
+          <div className="flex items-center justify-between">
+            <span className="text-slate-500">מפעיל מחובר:</span>
+            <span className="font-semibold text-slate-900">{operator.name}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-slate-500">סנכרון Real-time:</span>
+            <span
+              className={`inline-flex items-center gap-1 font-semibold ${
+                realtime.syncStatus.sseConnected ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              <Radio className="w-3 h-3" />
+              <span>{realtime.syncStatus.sseConnected ? 'מחובר' : 'מקומי'}</span>
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-slate-500">Hot Reload:</span>
+            <span className="font-mono font-semibold text-blue-700">
+              rev #{realtime.syncStatus.hotReloadRevision}
+            </span>
+          </div>
           <div className="flex items-center justify-between">
             <span className="text-slate-500">שירותים מחוברים:</span>
             <span className="font-mono font-semibold text-emerald-700">
@@ -670,11 +744,7 @@ export function App() {
             </span>
           </div>
           <div className="flex items-center justify-between">
-            <span className="text-slate-500">כלים מוטמעים:</span>
-            <span className="font-mono font-semibold text-slate-900">{tools.length}</span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-500">מצב תחביר:</span>
+            <span className="text-slate-500">תחביר קוד השרת:</span>
             <span className={validation.valid ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
               {validation.valid ? 'Syntax OK' : 'שגיאת תחביר'}
             </span>
@@ -683,39 +753,109 @@ export function App() {
       </aside>
 
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="bg-white border-b border-slate-200 px-6 py-3.5 flex items-center justify-between gap-8">
-          <div className="text-sm font-semibold text-slate-900 whitespace-nowrap shrink-0">
-            {activeNavItem.label}
+        <header className="bg-white border-b border-slate-200 px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="text-sm font-semibold text-slate-900 whitespace-nowrap shrink-0">
+              {activeNavItem.label}
+            </div>
+            <span className="hidden md:inline text-slate-300" aria-hidden="true">/</span>
+            <span className="hidden md:inline text-xs font-mono text-slate-500 whitespace-nowrap shrink-0" dir="ltr">
+              {activeNavItem.subLabel}
+            </span>
           </div>
 
-          <div className="hidden md:flex items-center gap-4 text-xs text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
-            <span>ח. סבן חומרי בניין</span>
-            <span aria-hidden="true">/</span>
-            <span className="font-mono" dir="ltr">{activeNavItem.subLabel}</span>
-            <span aria-hidden="true">/</span>
-            <span>{validation.stats.lines} שורות</span>
-          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <select
+                value={operatorRole}
+                onChange={(e) => setOperatorRole(e.target.value as OperatorRole)}
+                className="bg-transparent text-xs font-semibold text-slate-800 focus:outline-none cursor-pointer"
+                aria-label="בחירת פרופיל מפעיל RBAC"
+              >
+                <option value="rami">ראמי מסארווה (מנהל מלא)</option>
+                <option value="harel">הראל אידלסון (צפייה בלבד)</option>
+                <option value="unauthorized">משתמש לא מורשה (בדיקת RBAC)</option>
+              </select>
+            </div>
 
-          <button
-            type="button"
-            onClick={handleCopyFullCode}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {headerCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>{headerCopied ? 'הקוד הועתק!' : 'העתק קובץ שרת מלא'}</span>
-          </button>
+            <button
+              type="button"
+              onClick={handleCopyFullCode}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {headerCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{headerCopied ? 'הקוד הועתק!' : 'העתק קובץ שרת מלא'}</span>
+            </button>
+          </div>
         </header>
 
-        <main className="flex-1 p-5 lg:p-7 max-w-[1440px] w-full mx-auto">
-          {activeTab === 'canvas' && (
-            <ServerCodeCanvas
+        {realtime.lastRbacError && (
+          <div className="mx-5 lg:mx-7 mt-4 bg-red-50 border border-red-200 rounded-xl px-4 py-2.5 text-xs text-red-900 flex items-center justify-between gap-3">
+            <span>{realtime.lastRbacError}</span>
+            <button
+              type="button"
+              onClick={realtime.clearRbacError}
+              className="font-semibold text-red-700 hover:underline cursor-pointer"
+            >
+              סגור
+            </button>
+          </div>
+        )}
+
+        <main className="flex-1 p-5 lg:p-7 max-w-[1480px] w-full mx-auto">
+          {activeTab === 'whatsapp' && (
+            <WhatsAppLiveCanvas
+              chats={realtime.chats}
+              messagesByChat={realtime.messagesByChat}
+              activeTools={tools}
+              behaviorRules={behaviorRules}
+              systemPrompt={systemPrompt}
+              catalog={catalog}
+              syncStatus={realtime.syncStatus}
+              operator={operator}
+              soundEnabled={soundEnabled}
+              onToggleSound={() => setSoundEnabled((s) => !s)}
+              onUpdateChatSettings={realtime.updateChatSettings}
+              onSendMessage={realtime.sendMessage}
+              onRecordTelemetry={(latencyMs) => {
+                setSimRequestsCount((c) => c + 1);
+                setSimAvgLatency((prev) => (prev === 0 ? latencyMs : Math.round((prev + latencyMs) / 2)));
+              }}
+            />
+          )}
+
+          {activeTab === 'cloud_studio' && (
+            <CloudEditorAndToolsStudio
+              tools={tools}
+              behaviorRules={behaviorRules}
+              systemPrompt={systemPrompt}
+              hotReloadEnabled={hotReloadEnabled}
+              defaultParallelRule={defaultParallelRule}
+              versions={realtime.versions}
+              syncStatus={realtime.syncStatus}
+              operator={operator}
+              onChangeBehaviorRules={setBehaviorRules}
+              onChangeSystemPrompt={setSystemPrompt}
+              onChangeHotReload={setHotReloadEnabled}
+              onChangeDefaultParallelRule={setDefaultParallelRule}
+              onSaveToCloud={(diffSummary) =>
+                realtime.saveCloudConfig({
+                  tools,
+                  behaviorRules,
+                  systemPrompt,
+                  hotReloadEnabled,
+                  defaultParallelRule,
+                  diffSummary,
+                })
+              }
+              onRollbackVersion={realtime.rollbackVersion}
               modules={modules}
               fullCode={fullCode}
               validation={validation}
               autoRepair={autoRepair}
               loadedFileName={loadedServerFile?.fileName || null}
               nodeVerifyState={nodeVerifyState}
-              tools={tools}
               onCopyFull={handleCopyFullCode}
               onRepairAndCopyAll={handleRepairAndCopyAll}
               onDownloadFull={handleDownloadFullCode}
@@ -773,20 +913,14 @@ export function App() {
             />
           )}
 
-          {activeTab === 'simulator' && (
-            <NoaLiveSimulator
-              systemPrompt={systemPrompt}
+          {activeTab === 'admin' && (
+            <AdminCommandDashboard
+              operator={operator}
+              onSelectOperatorRole={setOperatorRole}
+              chats={realtime.chats}
+              alerts={realtime.alerts}
+              syncStatus={realtime.syncStatus}
               tools={tools}
-              catalog={catalog}
-              onRecordTelemetry={(latencyMs) => {
-                setSimRequestsCount((c) => c + 1);
-                setSimAvgLatency((prev) => (prev === 0 ? latencyMs : Math.round((prev + latencyMs) / 2)));
-              }}
-            />
-          )}
-
-          {activeTab === 'metrics' && (
-            <MetricsTelemetry
               env={env}
               endpoints={endpoints}
               onRunFullConnect={runFullConnect}
@@ -800,13 +934,7 @@ export function App() {
               isProbingAll={isProbingAll}
               catalog={catalog}
               trucks={trucks}
-              agentStats={{
-                knownCustomersCount: 28,
-                knowledgeRulesCount: 14,
-                openTasksCount: 3,
-                commandMode: 'scheduled',
-                isMuted: false,
-              }}
+              onNavigateToWhatsApp={() => setActiveTab('whatsapp')}
             />
           )}
 
@@ -817,7 +945,7 @@ export function App() {
               secretsConfigured={secretsConfigured}
               onProcessFileContent={handleProcessFileContent}
               onUpdateEnvField={(patch) => setEnv((prev) => ({ ...prev, ...patch }))}
-              onNavigateToCanvas={() => setActiveTab('canvas')}
+              onNavigateToCanvas={() => setActiveTab('cloud_studio')}
             />
           )}
         </main>

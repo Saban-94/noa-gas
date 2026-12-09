@@ -1,4 +1,33 @@
-export type StudioTab = 'canvas' | 'simulator' | 'metrics' | 'files';
+export type StudioTab = 'whatsapp' | 'cloud_studio' | 'admin' | 'files';
+
+export type ChatWorkMode = 'auto' | 'takeover' | 'readonly' | 'parallel';
+
+export type ParallelInterventionRule =
+  | 'silent_when_rami_writes'
+  | 'assist_on_request'
+  | 'fill_tools_only';
+
+export type MessageRole = 'customer' | 'noa' | 'rami' | 'system';
+
+export type MessageReadStatus = 'sent' | 'delivered' | 'read';
+
+export type ChatType = 'private' | 'dispatch_group';
+
+export type ChatFilterMode = 'all' | 'unread' | 'takeover' | 'dispatch_group' | 'private';
+
+export type OperatorRole = 'rami' | 'harel' | 'unauthorized';
+
+export interface OperatorProfile {
+  id: OperatorRole;
+  name: string;
+  phone: string;
+  roleTitle: string;
+  canEditCloud: boolean;
+  canTakeoverChat: boolean;
+  canSendManual: boolean;
+  canRollback: boolean;
+  canViewAdmin: boolean;
+}
 
 export interface ToolParamDef {
   name: string;
@@ -18,6 +47,107 @@ export interface ServerToolDef {
   params: ToolParamDef[];
   isCore?: boolean;
   handlerCode?: string;
+}
+
+export interface BehaviorRuleDef {
+  id: string;
+  title: string;
+  instruction: string;
+  category: 'guardrail' | 'logistics' | 'tone' | 'dispatch';
+  enabled: boolean;
+  locked?: boolean;
+}
+
+export interface CloudConfigPayload {
+  tools: ServerToolDef[];
+  behaviorRules: BehaviorRuleDef[];
+  systemPrompt: string;
+  hotReloadEnabled: boolean;
+  defaultParallelRule: ParallelInterventionRule;
+}
+
+export interface CloudConfigVersion {
+  versionId: string;
+  versionNumber: number;
+  updatedAt: string;
+  authorName: string;
+  authorPhone: string;
+  diffSummary: string;
+  tools: ServerToolDef[];
+  behaviorRules: BehaviorRuleDef[];
+  systemPrompt: string;
+  hotReloadEnabled: boolean;
+  defaultParallelRule: ParallelInterventionRule;
+}
+
+export interface FirebaseChatRecord {
+  chatId: string;
+  phone: string;
+  name: string;
+  tier: string;
+  comaxNumber?: string;
+  activeSite?: string;
+  chatType: ChatType;
+  unreadCount: number;
+  workMode: ChatWorkMode;
+  parallelRule: ParallelInterventionRule;
+  lastMessageText: string;
+  lastMessageAt: string;
+  lastMessageTs: number;
+  lastMessageSource: string;
+  blocked?: boolean;
+  notes?: string;
+}
+
+export interface FirebaseMessageMeta {
+  sender: string;
+  role: MessageRole;
+  timestamp: string;
+  ts: number;
+  readStatus: MessageReadStatus;
+  acked: boolean;
+  source: string;
+  chatType: ChatType;
+  seenByNoa?: boolean;
+  blocked?: boolean;
+  blockReason?: string;
+}
+
+export interface FirebaseMessageRecord {
+  id: string;
+  chatId: string;
+  text: string;
+  meta: FirebaseMessageMeta;
+  productCard?: CatalogProduct;
+  trace?: {
+    detectedTier: string;
+    activeStage: string;
+    recommendedTruck?: string;
+    toolsTriggered: ToolTraceItem[];
+    guardrailsChecked: GuardrailCheckItem[];
+    latencyMs: number;
+    modelUsed: string;
+    blocked?: boolean;
+    blockReason?: string;
+  };
+}
+
+export interface RealtimeAlertItem {
+  id: string;
+  level: 'info' | 'warning' | 'critical';
+  title: string;
+  detail: string;
+  chatId?: string;
+  timestamp: string;
+}
+
+export interface FirebaseSyncStatus {
+  mode: 'connected_rtdb' | 'local_server_fallback' | 'offline_browser_cache';
+  rtdbUrl: string;
+  lastSyncedAt: string;
+  detail: string;
+  sseConnected: boolean;
+  hotReloadRevision: number;
 }
 
 export interface ParsedEnvConfig {

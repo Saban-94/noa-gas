@@ -144,9 +144,226 @@ async function callGasGet(gasExecUrl: string, gasToken: string, action: string, 
   }
 }
 
+import {
+  DEFAULT_PROMPT_V71,
+  INITIAL_ALERTS,
+  INITIAL_BEHAVIOR_RULES,
+  INITIAL_FIREBASE_CHATS,
+  INITIAL_FIREBASE_MESSAGES,
+  INITIAL_TOOLS,
+} from './src/data/initialServerData';
+import type {
+  BehaviorRuleDef,
+  CloudConfigPayload,
+  CloudConfigVersion,
+  FirebaseChatRecord,
+  FirebaseMessageRecord,
+  FirebaseSyncStatus,
+  RealtimeAlertItem,
+  ServerToolDef,
+} from './src/types/studio';
+
+const CLOUD_STATE_DIR = path.join(__dirname, '.data');
+const CLOUD_STATE_FILE = path.join(CLOUD_STATE_DIR, 'noa-cloud-state.json');
+
+const ALLOWED_ADMIN_SUFFIXES = ['508860896', '508861080', '508801080'];
+const VIEW_ONLY_ADMIN_SUFFIXES = ['505227724'];
+
+function normalizeDigits(v: string): string {
+  return String(v || '').replace(/\D/g, '');
+}
+
+function isRamiAuthorized(phone?: string): boolean {
+  const d = normalizeDigits(phone || '');
+  if (d.length < 9) return false;
+  return ALLOWED_ADMIN_SUFFIXES.some((suf) => d.endsWith(suf));
+}
+
+function isAdminViewerAuthorized(phone?: string): boolean {
+  if (isRamiAuthorized(phone)) return true;
+  const d = normalizeDigits(phone || '');
+  return VIEW_ONLY_ADMIN_SUFFIXES.some((suf) => d.endsWith(suf));
+}
+
+function formatNowILTime(): string {
+  try {
+    return new Intl.DateTimeFormat('he-IL', {
+      timeZone: 'Asia/Jerusalem',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date());
+  } catch {
+    return new Date().toTimeString().slice(0, 5);
+  }
+}
+
+interface ServerRealtimeState {
+  chats: FirebaseChatRecord[];
+  messages: Record<string, FirebaseMessageRecord[]>;
+  alerts: RealtimeAlertItem[];
+  cloudConfig: CloudConfigPayload;
+  versions: CloudConfigVersion[];
+  hotReloadRevision: number;
+  firebaseSyncStatus: Omit<FirebaseSyncStatus, 'sseConnected'>;
+}
+
+function buildInitialRealtimeState(rtdbUrl: string): ServerRealtimeState {
+  const initialVersion: CloudConfigVersion = {
+    versionId: 'v1',
+    versionNumber: 1,
+    updatedAt: new Date().toISOString(),
+    authorName: 'ראמי מסארווה',
+    authorPhone: '972508860896',
+    diffSummary: 'גרסת בסיס ראשונית — חוקת נועה v7.1 + 10 כלי מוח מרכזיים',
+    tools: INITIAL_TOOLS,
+    behaviorRules: INITIAL_BEHAVIOR_RULES,
+    systemPrompt: DEFAULT_PROMPT_V71,
+    hotReloadEnabled: true,
+    defaultParallelRule: 'silent_when_rami_writes',
+  };
+
+  return {
+    chats: JSON.parse(JSON.stringify(INITIAL_FIREBASE_CHATS)),
+    messages: JSON.parse(JSON.stringify(INITIAL_FIREBASE_MESSAGES)),
+    alerts: JSON.parse(JSON.stringify(INITIAL_ALERTS)),
+    cloudConfig: {
+      tools: JSON.parse(JSON.stringify(INITIAL_TOOLS)),
+      behaviorRules: JSON.parse(JSON.stringify(INITIAL_BEHAVIOR_RULES)),
+      systemPrompt: DEFAULT_PROMPT_V71,
+      hotReloadEnabled: true,
+      defaultParallelRule: 'silent_when_rami_writes',
+    },
+    versions: [initialVersion],
+    hotReloadRevision: 1,
+    firebaseSyncStatus: {
+      mode: 'local_server_fallback',
+      rtdbUrl,
+      lastSyncedAt: formatNowILTime(),
+      detail: 'סנכרון שרת מקומי פעיל (ממתין לכתיבה ראשונה ל-RTDB)',
+      hotReloadRevision: 1,
+    },
+  };
+}
+
+function loadRealtimeState(rtdbUrl: string): ServerRealtimeState {
+  try {
+    if (fs.existsSync(CLOUD_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CLOUD_STATE_FILE, 'utf8')) as Partial<ServerRealtimeState>;
+      const base = buildInitialRealtimeState(rtdbUrl);
+      return {
+        ...base,
+        ...parsed,
+        cloudConfig: parsed.cloudConfig ? { ...base.cloudConfig, ...parsed.cloudConfig } : base.cloudConfig,
+        firebaseSyncStatus: {
+          ...base.firebaseSyncStatus,
+          ...(parsed.firebaseSyncStatus || {}),
+          rtdbUrl,
+        },
+      };
+    }
+  } catch {
+    // fallback to clean seed
+  }
+  return buildInitialRealtimeState(rtdbUrl);
+}
+
+function persistRealtimeState(state: ServerRealtimeState) {
+  try {
+    if (!fs.existsSync(CLOUD_STATE_DIR)) fs.mkdirSync(CLOUD_STATE_DIR, { recursive: true });
+    fs.writeFileSync(CLOUD_STATE_FILE, JSON.stringify(state, null, 2), 'utf8');
+  } catch {
+    // ignore disk error
+  }
+}
+
+async function syncPathToFirebaseRtdb(
+  rtdbUrl: string,
+  subPath: string,
+  payload: unknown
+): Promise<{ ok: boolean; status: number; detail: string }> {
+  if (!rtdbUrl) {
+    return { ok: false, status: 0, detail: 'חסר FIREBASE_RTDB_URL ב-.env' };
+  }
+  const cleanBase = rtdbUrl.replace(/\/$/, '');
+  const cleanPath = subPath.replace(/^\//, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${cleanBase}/${cleanPath}.json`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (res.ok) {
+      return { ok: true, status: res.status, detail: 'מחובר ומסונכרן בזמן אמת מול Firebase RTDB' };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        status: res.status,
+        detail: 'Firebase RTDB מאובטח (HTTP 401) — פועל בסנכרון שרת מקומי + Hot Reload בזמן אמת',
+      };
+    }
+    return { ok: false, status: res.status, detail: `HTTP ${res.status} — פועל בגיבוי שרת מקומי` };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      status: 0,
+      detail: `${err instanceof Error ? err.message : 'network_error'} — פועל בגיבוי שרת מקומי`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+
+  const bootEnv = getMergedServerEnv();
+  const rtState = loadRealtimeState(bootEnv.FIREBASE_RTDB_URL || '');
+  const sseClients = new Set<express.Response>();
+
+  const broadcastSse = (event: string, data: unknown) => {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  const syncFirebaseAndPersist = async (subPath: string, payload: unknown) => {
+    persistRealtimeState(rtState);
+    const currentEnv = getMergedServerEnv();
+    const res = await syncPathToFirebaseRtdb(currentEnv.FIREBASE_RTDB_URL || '', subPath, payload);
+    rtState.firebaseSyncStatus = {
+      mode: res.ok ? 'connected_rtdb' : 'local_server_fallback',
+      rtdbUrl: currentEnv.FIREBASE_RTDB_URL || '',
+      lastSyncedAt: formatNowILTime(),
+      detail: res.detail,
+      hotReloadRevision: rtState.hotReloadRevision,
+    };
+    persistRealtimeState(rtState);
+    broadcastSse('sync_status', rtState.firebaseSyncStatus);
+    return rtState.firebaseSyncStatus;
+  };
+
+  const pushAlert = (alert: Omit<RealtimeAlertItem, 'id' | 'timestamp'>) => {
+    const item: RealtimeAlertItem = {
+      id: `al-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: formatNowILTime(),
+      ...alert,
+    };
+    rtState.alerts = [item, ...rtState.alerts].slice(0, 40);
+    persistRealtimeState(rtState);
+    broadcastSse('alert_added', item);
+    return item;
+  };
 
   // 0. Sanitized Server .env Snapshot (never sends raw secret keys to browser)
   app.get('/api/connection-snapshot', (_req, res) => {
@@ -562,16 +779,18 @@ async function startServer() {
     return res.json(probeResult);
   });
 
-  // 3. Noa Live Simulator powered by server-side Gemini API + Live GAS lookups
+  // 3. Noa Live Simulator powered by server-side Gemini API + Live GAS lookups + Hot Reload Cloud Config
   app.post('/api/simulate-chat', async (req, res) => {
     const startedAt = Date.now();
     const {
       message,
       persona,
+      chatId,
       isGroup = false,
       history = [],
       systemPrompt = '',
       activeTools = [],
+      behaviorRules = [],
       catalogSample = [],
     } = req.body || {};
 
@@ -579,7 +798,14 @@ async function startServer() {
       return res.status(400).json({ error: 'הודעה חסרה' });
     }
 
-    if (isGroup) {
+    const effectivePrompt = systemPrompt || rtState.cloudConfig.systemPrompt;
+    const effectiveTools = Array.isArray(activeTools) && activeTools.length > 0 ? activeTools : rtState.cloudConfig.tools;
+    const effectiveRules: BehaviorRuleDef[] =
+      Array.isArray(behaviorRules) && behaviorRules.length > 0 ? behaviorRules : rtState.cloudConfig.behaviorRules;
+
+    const targetChat = chatId ? rtState.chats.find((c) => c.chatId === chatId) : undefined;
+
+    if (isGroup || String(chatId || '').includes('@g.us') || targetChat?.chatType === 'dispatch_group') {
       return res.json({
         blocked: true,
         blockReason: 'GROUP_SILENCE',
@@ -594,7 +820,11 @@ async function startServer() {
       });
     }
 
-    if (persona?.id === 'harel' || String(persona?.phone || '').includes('505227724')) {
+    if (
+      persona?.id === 'harel' ||
+      String(persona?.phone || '').includes('505227724') ||
+      String(chatId || '').includes('505227724')
+    ) {
       return res.json({
         blocked: true,
         blockReason: 'HAREL_HARD_BLOCK',
@@ -614,6 +844,86 @@ async function startServer() {
         latencyMs: Date.now() - startedAt,
         modelUsed: 'deterministic-guardrail',
       });
+    }
+
+    if (targetChat?.workMode === 'takeover') {
+      return res.json({
+        blocked: true,
+        blockReason: 'RAMI_TAKEOVER_ACTIVE',
+        reply: '',
+        detectedTier: targetChat.tier || 'TAKEOVER',
+        toolsTriggered: [],
+        guardrailsChecked: [
+          { rule: 'מצב השתלטות של ראמי פעיל', passed: true, detail: 'נועה מושהית בשיחה זו עד שראמי ישחרר שליטה' },
+        ],
+        latencyMs: Date.now() - startedAt,
+        modelUsed: 'deterministic-guardrail',
+      });
+    }
+
+    if (targetChat?.workMode === 'readonly') {
+      return res.json({
+        blocked: true,
+        blockReason: 'READ_ONLY_MONITOR',
+        reply: '',
+        detectedTier: targetChat.tier || 'READ_ONLY',
+        toolsTriggered: [],
+        guardrailsChecked: [
+          { rule: 'מצב צפייה בלבד (ניטור שקט)', passed: true, detail: 'ניטור שיחה ללא התערבות בוט' },
+        ],
+        latencyMs: Date.now() - startedAt,
+        modelUsed: 'deterministic-guardrail',
+      });
+    }
+
+    if (targetChat?.workMode === 'parallel') {
+      const chatMsgs = rtState.messages[targetChat.chatId] || [];
+      const recentRamiMsg = [...chatMsgs].reverse().find((m) => m.meta.role === 'rami');
+      const lastCustomerMsg = [...chatMsgs].reverse().find((m) => m.meta.role === 'customer');
+      const ramiAnsweredLast =
+        recentRamiMsg && (!lastCustomerMsg || recentRamiMsg.meta.ts >= lastCustomerMsg.meta.ts);
+
+      if (targetChat.parallelRule === 'silent_when_rami_writes' && ramiAnsweredLast) {
+        return res.json({
+          blocked: true,
+          blockReason: 'PARALLEL_RAMI_ACTIVE',
+          reply: '',
+          detectedTier: targetChat.tier || 'PARALLEL_STANDBY',
+          toolsTriggered: [],
+          guardrailsChecked: [
+            {
+              rule: 'כתיבה מקבילית — ראמי מטפל כרגע',
+              passed: true,
+              detail: 'נועה ראתה את הודעת ראמי ואינה מתערבת כדי לא להתנגש',
+            },
+          ],
+          latencyMs: Date.now() - startedAt,
+          modelUsed: 'deterministic-guardrail',
+        });
+      }
+
+      if (
+        targetChat.parallelRule === 'assist_on_request' &&
+        ramiAnsweredLast &&
+        !/נועה|מוצר|מק"ט|מק״ט|סיקה|מלט|בלה|מנוף/i.test(message)
+      ) {
+        return res.json({
+          blocked: true,
+          blockReason: 'PARALLEL_WAIT_REQUEST',
+          reply: '',
+          detectedTier: targetChat.tier || 'PARALLEL_STANDBY',
+          toolsTriggered: [],
+          guardrailsChecked: [
+            {
+              rule: 'כתיבה מקבילית — התערבות רק לבקשה',
+              passed: true,
+              detail: 'הלקוח לא פנה לנועה או לכלי מוצר — ממתין לראמי',
+            },
+          ],
+          latencyMs: Date.now() - startedAt,
+          modelUsed: 'deterministic-guardrail',
+        });
+      }
     }
 
     // Fetch live context from GAS in parallel (best-effort, fast timeout)
@@ -671,9 +981,14 @@ async function startServer() {
     }
 
     try {
-      const toolsListText = Array.isArray(activeTools)
-        ? activeTools.map((t: { name: string; description: string; gasAction?: string }) => `- ${t.name}: ${t.description} (GAS: ${t.gasAction || 'internal'})`).join('\n')
+      const toolsListText = Array.isArray(effectiveTools)
+        ? effectiveTools.map((t: { name: string; description: string; gasAction?: string }) => `- ${t.name}: ${t.description} (GAS: ${t.gasAction || 'internal'})`).join('\n')
         : '';
+
+      const rulesListText = effectiveRules
+        .filter((r) => r.enabled)
+        .map((r) => `- ${r.title}: ${r.instruction}`)
+        .join('\n');
 
       const catalogText = Array.isArray(liveGasCatalogRows)
         ? liveGasCatalogRows
@@ -685,7 +1000,10 @@ async function startServer() {
         : '';
 
       const instruction = [
-        systemPrompt || 'את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בע״מ בהוד השרון, בניהול ראמי מסארווה.',
+        effectivePrompt || 'את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בע״מ בהוד השרון, בניהול ראמי מסארווה.',
+        '',
+        '--- כללי התנהגות פעילים מהענן (Hot Reload) ---',
+        rulesListText,
         '',
         '--- כלים זמינים בשרת ---',
         toolsListText,
@@ -696,12 +1014,12 @@ async function startServer() {
         '--- נתוני פונה נוכחי (זיקית + GAS) ---',
         JSON.stringify({
           id: persona?.id,
-          name: persona?.name,
-          phone: persona?.phone,
-          tier: persona?.tier,
-          comaxNumber: persona?.comaxNumber || null,
-          activeSite: persona?.activeSite || null,
-          notes: persona?.notes || '',
+          name: persona?.name || targetChat?.name,
+          phone: persona?.phone || targetChat?.phone,
+          tier: persona?.tier || targetChat?.tier,
+          comaxNumber: persona?.comaxNumber || targetChat?.comaxNumber || null,
+          activeSite: persona?.activeSite || targetChat?.activeSite || null,
+          notes: persona?.notes || targetChat?.notes || '',
           liveGasMatch: liveGasCustomer,
         }),
         '',
@@ -795,6 +1113,375 @@ async function startServer() {
         message: msg,
       });
     }
+  });
+
+  // 4. Firebase Real-time Stream (SSE) & State Snapshot
+  app.get('/api/realtime/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    sseClients.add(res);
+    res.write(
+      `event: state_sync\ndata: ${JSON.stringify({
+        ...rtState,
+        firebaseSyncStatus: { ...rtState.firebaseSyncStatus, sseConnected: true },
+      })}\n\n`
+    );
+
+    const keepalive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepalive);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(keepalive);
+      sseClients.delete(res);
+    });
+  });
+
+  app.get('/api/realtime/state', (req, res) => {
+    const actorPhone = String(req.headers['x-operator-phone'] || '');
+    if (actorPhone && !isAdminViewerAuthorized(actorPhone)) {
+      return res.status(403).json({ error: 'RBAC_FORBIDDEN', message: 'גישה חסומה — מורשה לראמי והראל בלבד' });
+    }
+    return res.json({
+      ...rtState,
+      firebaseSyncStatus: { ...rtState.firebaseSyncStatus, sseConnected: sseClients.size > 0 },
+    });
+  });
+
+  // 5. WhatsApp Chats & Messages Real-time Operations (Parallel Writing, Takeover, Read Receipts)
+  app.patch('/api/chats/:chatId', async (req, res) => {
+    const chatId = decodeURIComponent(req.params.chatId);
+    const { workMode, parallelRule, markRead, operatorPhone } = req.body || {};
+
+    if ((workMode || parallelRule) && !isRamiAuthorized(operatorPhone)) {
+      return res.status(403).json({ error: 'RBAC_FORBIDDEN', message: 'הפעלת השתלטות / שינוי מצב עבודה מותרת לראמי בלבד' });
+    }
+
+    const idx = rtState.chats.findIndex((c) => c.chatId === chatId);
+    if (idx < 0) return res.status(404).json({ error: 'CHAT_NOT_FOUND' });
+
+    const prevChat = rtState.chats[idx];
+    const updatedChat: FirebaseChatRecord = {
+      ...prevChat,
+      ...(workMode ? { workMode } : {}),
+      ...(parallelRule ? { parallelRule } : {}),
+      ...(markRead ? { unreadCount: 0 } : {}),
+    };
+    rtState.chats[idx] = updatedChat;
+
+    if (markRead && Array.isArray(rtState.messages[chatId])) {
+      rtState.messages[chatId] = rtState.messages[chatId].map((m) => ({
+        ...m,
+        meta: { ...m.meta, readStatus: 'read', acked: true },
+      }));
+    }
+
+    if (workMode && workMode !== prevChat.workMode) {
+      const modeNames: Record<string, string> = {
+        auto: 'נועה אוטומטית',
+        takeover: 'השתלטות ראמי',
+        readonly: 'צפייה בלבד',
+        parallel: 'כתיבה מקבילית',
+      };
+      pushAlert({
+        level: workMode === 'takeover' ? 'warning' : 'info',
+        title: `מצב שיחה עודכן: ${updatedChat.name}`,
+        detail: `הועבר למצב ${modeNames[workMode] || workMode}`,
+        chatId,
+      });
+    }
+
+    broadcastSse('chat_updated', { chat: updatedChat, messages: rtState.messages[chatId] || [] });
+    await syncFirebaseAndPersist(`chats/${chatId.replace(/[.#$\[\]]/g, '_')}`, updatedChat);
+    return res.json({ ok: true, chat: updatedChat });
+  });
+
+  app.post('/api/chats/:chatId/messages', async (req, res) => {
+    const chatId = decodeURIComponent(req.params.chatId);
+    const { text, role = 'rami', senderName, source, operatorPhone, productCard, trace, blocked, blockReason } = req.body || {};
+
+    if (!text || typeof text !== 'string') {
+      return res.status(400).json({ error: 'MISSING_MESSAGE_TEXT' });
+    }
+
+    if (role === 'rami' && !isRamiAuthorized(operatorPhone)) {
+      return res.status(403).json({ error: 'RBAC_FORBIDDEN', message: 'שליחת הודעה ידנית כראמי חסומה למשתמש זה' });
+    }
+
+    const idx = rtState.chats.findIndex((c) => c.chatId === chatId);
+    if (idx < 0) return res.status(404).json({ error: 'CHAT_NOT_FOUND' });
+
+    const chat = rtState.chats[idx];
+    const nowTs = Date.now();
+    const nowLabel = formatNowILTime();
+    const msgId = `msg-${nowTs}-${Math.random().toString(36).slice(2, 6)}`;
+
+    const computedSource =
+      source ||
+      (role === 'rami'
+        ? chat.chatType === 'dispatch_group'
+          ? 'ראמי לקבוצת סידור'
+          : 'ראמי ידני'
+        : role === 'noa'
+        ? 'נועה AI'
+        : role === 'system'
+        ? 'מערכת הגנה'
+        : chat.chatType === 'dispatch_group'
+        ? 'קבוצת סידור'
+        : 'WhatsApp נכנס');
+
+    const newMessage: FirebaseMessageRecord = {
+      id: msgId,
+      chatId,
+      text: text.trim(),
+      meta: {
+        sender:
+          senderName ||
+          (role === 'rami' ? 'ראמי מסארווה' : role === 'noa' ? 'נועה AI' : role === 'system' ? 'מערכת' : chat.name),
+        role,
+        timestamp: nowLabel,
+        ts: nowTs,
+        readStatus: role === 'customer' ? 'delivered' : 'sent',
+        acked: role !== 'customer',
+        source: computedSource,
+        chatType: chat.chatType,
+        seenByNoa: role === 'rami' && chat.workMode === 'parallel',
+        blocked: Boolean(blocked),
+        blockReason,
+      },
+      ...(productCard ? { productCard } : {}),
+      ...(trace ? { trace } : {}),
+    };
+
+    const existing = rtState.messages[chatId] || [];
+    rtState.messages[chatId] = [...existing, newMessage];
+
+    const updatedChat: FirebaseChatRecord = {
+      ...chat,
+      lastMessageText: newMessage.text,
+      lastMessageAt: nowLabel,
+      lastMessageTs: nowTs,
+      lastMessageSource: computedSource,
+      unreadCount: role === 'customer' ? chat.unreadCount + 1 : 0,
+    };
+    rtState.chats[idx] = updatedChat;
+
+    // Sort chats so freshest conversation jumps to top
+    rtState.chats.sort((a, b) => b.lastMessageTs - a.lastMessageTs);
+
+    broadcastSse('message_added', { chatId, message: newMessage, chat: updatedChat });
+
+    if (role === 'customer' && (chat.blocked || chat.phone.includes('505227724'))) {
+      pushAlert({
+        level: 'critical',
+        title: `התקבלה הודעה מהראל (נחסמה תגובת בוט)`,
+        detail: newMessage.text.slice(0, 90),
+        chatId,
+      });
+    } else if (role === 'customer') {
+      pushAlert({
+        level: 'info',
+        title: `הודעה חדשה מ-${chat.name}`,
+        detail: newMessage.text.slice(0, 90),
+        chatId,
+      });
+    }
+
+    // Async delivery -> read receipt progression for outgoing messages
+    if (role === 'rami' || role === 'noa') {
+      setTimeout(() => {
+        const list = rtState.messages[chatId];
+        const target = list?.find((m) => m.id === msgId);
+        if (target && target.meta.readStatus === 'sent') {
+          target.meta.readStatus = 'delivered';
+          broadcastSse('message_status_updated', { chatId, messageId: msgId, readStatus: 'delivered' });
+        }
+      }, 450);
+      setTimeout(() => {
+        const list = rtState.messages[chatId];
+        const target = list?.find((m) => m.id === msgId);
+        if (target && target.meta.readStatus !== 'read') {
+          target.meta.readStatus = 'read';
+          target.meta.acked = true;
+          persistRealtimeState(rtState);
+          broadcastSse('message_status_updated', { chatId, messageId: msgId, readStatus: 'read' });
+        }
+      }, 1400);
+    }
+
+    const safeChatKey = chatId.replace(/[.#$\[\]]/g, '_');
+    await syncFirebaseAndPersist(`messages/${safeChatKey}/${msgId}`, newMessage);
+    await syncFirebaseAndPersist(`chats/${safeChatKey}`, updatedChat);
+
+    return res.json({ ok: true, message: newMessage, chat: updatedChat });
+  });
+
+  // 6. Cloud Config Save, Version Snapshot, Hot Reload & 1-Click Rollback
+  app.post('/api/cloud-config', async (req, res) => {
+    const {
+      tools,
+      behaviorRules,
+      systemPrompt,
+      hotReloadEnabled = true,
+      defaultParallelRule = 'silent_when_rami_writes',
+      diffSummary = 'עדכון ענן מ-Canvas Studio',
+      operatorPhone,
+      operatorName = 'ראמי מסארווה',
+    } = req.body || {};
+
+    if (!isRamiAuthorized(operatorPhone)) {
+      return res.status(403).json({
+        error: 'RBAC_FORBIDDEN',
+        message: 'עריכת ענן ושמירת גרסאות מותרות לראמי (מנהל המערכת) בלבד',
+      });
+    }
+
+    const nextTools: ServerToolDef[] = Array.isArray(tools) ? tools : rtState.cloudConfig.tools;
+    const nextRules: BehaviorRuleDef[] = Array.isArray(behaviorRules)
+      ? behaviorRules
+      : rtState.cloudConfig.behaviorRules;
+    const nextPrompt: string = typeof systemPrompt === 'string' && systemPrompt.trim() ? systemPrompt : rtState.cloudConfig.systemPrompt;
+
+    const nextNum = (rtState.versions[0]?.versionNumber || rtState.versions.length) + 1;
+    const version: CloudConfigVersion = {
+      versionId: `v${nextNum}-${Date.now().toString(36)}`,
+      versionNumber: nextNum,
+      updatedAt: new Date().toISOString(),
+      authorName: operatorName,
+      authorPhone: normalizeDigits(operatorPhone),
+      diffSummary: String(diffSummary || `עדכון גרסה v${nextNum}`),
+      tools: JSON.parse(JSON.stringify(nextTools)),
+      behaviorRules: JSON.parse(JSON.stringify(nextRules)),
+      systemPrompt: nextPrompt,
+      hotReloadEnabled: Boolean(hotReloadEnabled),
+      defaultParallelRule,
+    };
+
+    rtState.cloudConfig = {
+      tools: version.tools,
+      behaviorRules: version.behaviorRules,
+      systemPrompt: version.systemPrompt,
+      hotReloadEnabled: version.hotReloadEnabled,
+      defaultParallelRule: version.defaultParallelRule,
+    };
+    rtState.versions = [version, ...rtState.versions].slice(0, 25);
+    rtState.hotReloadRevision += 1;
+
+    pushAlert({
+      level: 'info',
+      title: `פורסמה גרסת ענן v${nextNum} (Hot Reload #${rtState.hotReloadRevision})`,
+      detail: version.diffSummary,
+    });
+
+    const syncStatus = await syncFirebaseAndPersist('cloudConfig/current', {
+      ...rtState.cloudConfig,
+      hotReloadRevision: rtState.hotReloadRevision,
+      versionId: version.versionId,
+      updatedAt: version.updatedAt,
+    });
+
+    broadcastSse('cloud_config_updated', {
+      cloudConfig: rtState.cloudConfig,
+      versions: rtState.versions,
+      hotReloadRevision: rtState.hotReloadRevision,
+      syncStatus,
+    });
+
+    return res.json({
+      ok: true,
+      version,
+      hotReloadRevision: rtState.hotReloadRevision,
+      syncStatus,
+    });
+  });
+
+  app.post('/api/cloud-config/rollback', async (req, res) => {
+    const { versionId, operatorPhone, operatorName = 'ראמי מסארווה' } = req.body || {};
+
+    if (!isRamiAuthorized(operatorPhone)) {
+      return res.status(403).json({
+        error: 'RBAC_FORBIDDEN',
+        message: 'שחזור גרסה (Rollback) מותר לראמי (מנהל המערכת) בלבד',
+      });
+    }
+
+    const target = rtState.versions.find((v) => v.versionId === versionId);
+    if (!target) {
+      return res.status(404).json({ error: 'VERSION_NOT_FOUND' });
+    }
+
+    const nextNum = (rtState.versions[0]?.versionNumber || rtState.versions.length) + 1;
+    const rollbackEntry: CloudConfigVersion = {
+      versionId: `v${nextNum}-rb-${Date.now().toString(36)}`,
+      versionNumber: nextNum,
+      updatedAt: new Date().toISOString(),
+      authorName: operatorName,
+      authorPhone: normalizeDigits(operatorPhone),
+      diffSummary: `שחזור (Rollback) מגרסה v${target.versionNumber}`,
+      tools: JSON.parse(JSON.stringify(target.tools)),
+      behaviorRules: JSON.parse(JSON.stringify(target.behaviorRules)),
+      systemPrompt: target.systemPrompt,
+      hotReloadEnabled: target.hotReloadEnabled,
+      defaultParallelRule: target.defaultParallelRule,
+    };
+
+    rtState.cloudConfig = {
+      tools: rollbackEntry.tools,
+      behaviorRules: rollbackEntry.behaviorRules,
+      systemPrompt: rollbackEntry.systemPrompt,
+      hotReloadEnabled: rollbackEntry.hotReloadEnabled,
+      defaultParallelRule: rollbackEntry.defaultParallelRule,
+    };
+    rtState.versions = [rollbackEntry, ...rtState.versions].slice(0, 25);
+    rtState.hotReloadRevision += 1;
+
+    pushAlert({
+      level: 'warning',
+      title: `בוצע Rollback לגרסה v${target.versionNumber}`,
+      detail: `Hot Reload #${rtState.hotReloadRevision} סונכרן לכל המופעים`,
+    });
+
+    const syncStatus = await syncFirebaseAndPersist('cloudConfig/current', {
+      ...rtState.cloudConfig,
+      hotReloadRevision: rtState.hotReloadRevision,
+      versionId: rollbackEntry.versionId,
+      updatedAt: rollbackEntry.updatedAt,
+    });
+
+    broadcastSse('cloud_config_updated', {
+      cloudConfig: rtState.cloudConfig,
+      versions: rtState.versions,
+      hotReloadRevision: rtState.hotReloadRevision,
+      syncStatus,
+    });
+
+    return res.json({
+      ok: true,
+      restoredFrom: target.versionId,
+      version: rollbackEntry,
+      hotReloadRevision: rtState.hotReloadRevision,
+      syncStatus,
+    });
+  });
+
+  // 7. Local Server Hot-Reload Pull Endpoint (consumed by noa_server_2.mjs)
+  app.get('/api/hot-reload', (_req, res) => {
+    const takeoverChats = rtState.chats
+      .filter((c) => c.workMode === 'takeover' || c.workMode === 'readonly')
+      .map((c) => ({ chatId: c.chatId, workMode: c.workMode }));
+    return res.json({
+      ok: true,
+      revision: rtState.hotReloadRevision,
+      cloudConfig: rtState.cloudConfig,
+      takeoverChats,
+    });
   });
 
   if (process.env.NODE_ENV !== 'production') {

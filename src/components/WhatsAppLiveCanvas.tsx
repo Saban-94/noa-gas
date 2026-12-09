@@ -1,0 +1,1021 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  CheckCheck,
+  Cpu,
+  Download,
+  Eye,
+  Hand,
+  Image as ImageIcon,
+  Lock,
+  Radio,
+  Search,
+  Send,
+  ShieldCheck,
+  Truck,
+  User,
+  Users,
+  Volume2,
+  VolumeX,
+  Youtube,
+} from 'lucide-react';
+import { SIMULATOR_PERSONAS } from '../data/initialServerData';
+import { exportChatHistory, type SendMessageOptions } from '../services/firebaseRealtimeLayer';
+import type {
+  BehaviorRuleDef,
+  CatalogProduct,
+  ChatFilterMode,
+  ChatWorkMode,
+  FirebaseChatRecord,
+  FirebaseMessageRecord,
+  FirebaseSyncStatus,
+  OperatorProfile,
+  ParallelInterventionRule,
+  ServerToolDef,
+} from '../types/studio';
+
+interface WhatsAppLiveCanvasProps {
+  chats: FirebaseChatRecord[];
+  messagesByChat: Record<string, FirebaseMessageRecord[]>;
+  activeTools: ServerToolDef[];
+  behaviorRules: BehaviorRuleDef[];
+  systemPrompt: string;
+  catalog: CatalogProduct[];
+  syncStatus: FirebaseSyncStatus;
+  operator: OperatorProfile;
+  soundEnabled: boolean;
+  onToggleSound: () => void;
+  onUpdateChatSettings: (
+    chatId: string,
+    patch: { workMode?: ChatWorkMode; parallelRule?: ParallelInterventionRule; markRead?: boolean }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onSendMessage: (
+    opts: SendMessageOptions
+  ) => Promise<{ ok: boolean; error?: string; message?: FirebaseMessageRecord }>;
+  onRecordTelemetry: (latencyMs: number) => void;
+}
+
+const WORK_MODE_OPTIONS: Array<{ id: ChatWorkMode; label: string; icon: React.ReactNode }> = [
+  { id: 'auto', label: 'נועה אוטומטית', icon: <Bot className="w-3.5 h-3.5" /> },
+  { id: 'takeover', label: 'השתלטות ראמי', icon: <Hand className="w-3.5 h-3.5" /> },
+  { id: 'parallel', label: 'כתיבה מקבילית', icon: <Radio className="w-3.5 h-3.5" /> },
+  { id: 'readonly', label: 'צפייה בלבד', icon: <Eye className="w-3.5 h-3.5" /> },
+];
+
+const PARALLEL_RULE_OPTIONS: Array<{ id: ParallelInterventionRule; label: string }> = [
+  { id: 'silent_when_rami_writes', label: 'לא מתערבת כשראמי כותב' },
+  { id: 'assist_on_request', label: 'מתערבת רק לבקשה / מק״ט' },
+  { id: 'fill_tools_only', label: 'ממלאת כלים וקטלוג בלבד' },
+];
+
+const FILTER_TABS: Array<{ id: ChatFilterMode; label: string }> = [
+  { id: 'all', label: 'הכל' },
+  { id: 'unread', label: 'לא נקרא' },
+  { id: 'takeover', label: 'השתלטות' },
+  { id: 'dispatch_group', label: 'קבוצת סידור' },
+  { id: 'private', label: 'פרטי' },
+];
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'נ';
+  if (parts.length === 1) return parts[0].slice(0, 2);
+  return `${parts[0][0]}${parts[1][0]}`;
+}
+
+function workModeShortLabel(mode: ChatWorkMode): string {
+  switch (mode) {
+    case 'takeover':
+      return 'השתלטות';
+    case 'parallel':
+      return 'מקבילית';
+    case 'readonly':
+      return 'צפייה בלבד';
+    default:
+      return 'אוטומטית';
+  }
+}
+
+export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
+  chats,
+  messagesByChat,
+  activeTools,
+  behaviorRules,
+  systemPrompt,
+  catalog,
+  syncStatus,
+  operator,
+  soundEnabled,
+  onToggleSound,
+  onUpdateChatSettings,
+  onSendMessage,
+  onRecordTelemetry,
+}) => {
+  const [selectedChatId, setSelectedChatId] = useState<string>(
+    chats[0]?.chatId || '972549644335@c.us'
+  );
+  const [searchQuery, setSearchQuery] = useState('');
+  const [filterMode, setFilterMode] = useState<ChatFilterMode>('all');
+  const [composerText, setComposerText] = useState('');
+  const [isSending, setIsSending] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  const selectedChat = useMemo(
+    () => chats.find((c) => c.chatId === selectedChatId) || chats[0],
+    [chats, selectedChatId]
+  );
+
+  const currentMessages = useMemo(
+    () => (selectedChat ? messagesByChat[selectedChat.chatId] || [] : []),
+    [messagesByChat, selectedChat]
+  );
+
+  const filteredChats = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return chats.filter((chat) => {
+      if (filterMode === 'unread' && chat.unreadCount === 0) return false;
+      if (filterMode === 'takeover' && chat.workMode !== 'takeover') return false;
+      if (filterMode === 'dispatch_group' && chat.chatType !== 'dispatch_group') return false;
+      if (filterMode === 'private' && chat.chatType !== 'private') return false;
+
+      if (!q) return true;
+      const msgsText = (messagesByChat[chat.chatId] || [])
+        .map((m) => m.text)
+        .join(' ')
+        .toLowerCase();
+      return (
+        chat.name.toLowerCase().includes(q) ||
+        chat.phone.toLowerCase().includes(q) ||
+        chat.lastMessageText.toLowerCase().includes(q) ||
+        msgsText.includes(q)
+      );
+    });
+  }, [chats, filterMode, searchQuery, messagesByChat]);
+
+  const unreadTotal = useMemo(
+    () => chats.reduce((acc, c) => acc + (c.unreadCount || 0), 0),
+    [chats]
+  );
+
+  const latestTrace = useMemo(() => {
+    for (let i = currentMessages.length - 1; i >= 0; i--) {
+      if (currentMessages[i].trace) return currentMessages[i].trace;
+    }
+    return null;
+  }, [currentMessages]);
+
+  const handleSelectChat = (chat: FirebaseChatRecord) => {
+    setSelectedChatId(chat.chatId);
+    setActionNotice(null);
+    if (chat.unreadCount > 0) {
+      onUpdateChatSettings(chat.chatId, { markRead: true });
+    }
+  };
+
+  const handleModeChange = async (mode: ChatWorkMode) => {
+    if (!selectedChat) return;
+    const res = await onUpdateChatSettings(selectedChat.chatId, { workMode: mode });
+    if (!res.ok && res.error) {
+      setActionNotice(res.error);
+      return;
+    }
+    setActionNotice(
+      mode === 'takeover'
+        ? 'מצב השתלטות הופעל — נועה לא תשלח הודעות אוטומטיות בשיחה זו.'
+        : mode === 'parallel'
+        ? 'כתיבה מקבילית הופעלה — נועה תזהה כל הודעה של ראמי ותתאים את עצמה.'
+        : mode === 'readonly'
+        ? 'מצב צפייה בלבד פעיל — האזנה שקטה ללא מענה.'
+        : 'נועה הוחזרה לפעולה אוטומטית מלאה בשיחה זו.'
+    );
+  };
+
+  const handleSendAsRami = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const text = composerText.trim();
+    if (!text || !selectedChat || isSending) return;
+    setIsSending(true);
+    setActionNotice(null);
+
+    const res = await onSendMessage({
+      chatId: selectedChat.chatId,
+      text,
+      role: 'rami',
+      senderName: operator.name,
+      source:
+        selectedChat.chatType === 'dispatch_group'
+          ? 'ראמי לקבוצת סידור'
+          : 'ראמי ידני',
+    });
+
+    if (!res.ok && res.error) {
+      setActionNotice(res.error);
+    } else {
+      setComposerText('');
+      if (selectedChat.workMode === 'parallel') {
+        setActionNotice('נשלח כראמי — סומן אצל נועה (seenByNoa) למניעת התנגשות.');
+      }
+      setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+    }
+    setIsSending(false);
+  };
+
+  const buildLocalFallbackReply = (chat: FirebaseChatRecord, text: string) => {
+    const matchedProd = catalog.find(
+      (c) =>
+        text.includes(c.sku) ||
+        c.name.includes(text) ||
+        c.keywords.some((kw) => text.toLowerCase().includes(kw.toLowerCase()))
+    );
+    if (matchedProd) {
+      return {
+        reply: `📦 *מילון_לוגסטי — ${matchedProd.name}*\n• מק"ט: ${matchedProd.sku}\n• יחידה/אריזה: ${matchedProd.unit} (${matchedProd.pkg})\n• כללים: ${matchedProd.rules}\n\nהאם להוסיף את המוצר להזמנה?`,
+        productCard: matchedProd,
+        toolsTriggered: [
+          {
+            name: 'lookup_logistics_product',
+            args: { query: matchedProd.sku },
+            resultSummary: `נמצא מק"ט ${matchedProd.sku} (${matchedProd.name})`,
+            latencyMs: 38,
+          },
+        ],
+        recommendedTruck: String(matchedProd.rules).includes('מנוף') ? 'hachmat' : 'ali',
+      };
+    }
+
+    if (/תעודת משלוח|חשבונית|מחיר|הנחה/.test(text)) {
+      return {
+        reply: `אעביר את הפנייה לראמי לטיפול מיידי בנושא ${/תעודה|חשבונית/.test(text) ? 'תעודת המשלוח' : 'הצעת המחיר'}. האם יש מספר הזמנה או הערה לצרף לראמי?`,
+        toolsTriggered: [
+          {
+            name: 'handoff_to_human',
+            args: { reason: 'מחיר / תעודת משלוח', summary: text.slice(0, 60) },
+            resultSummary: 'נשלחה התראת העברה מסודרת לראמי',
+            latencyMs: 24,
+          },
+        ],
+        recommendedTruck: 'none',
+      };
+    }
+
+    return {
+      reply: `הבנתי ${chat.name.split(' ')[0]} 👋 רשמתי אצלי (${chat.activeSite || 'סניף הוד השרון'}). מה הכמות המדויקת או מועד האספקה המבוקש?`,
+      toolsTriggered: [
+        {
+          name: 'find_customer',
+          args: { phone: chat.phone },
+          resultSummary: `זוהה ${chat.name} (${chat.tier})`,
+          latencyMs: 32,
+        },
+      ],
+      recommendedTruck: 'hachmat',
+    };
+  };
+
+  const handleSimulateIncomingCustomer = async (customText?: string) => {
+    const text = (customText ?? composerText).trim();
+    if (!text || !selectedChat || isSending) return;
+    setIsSending(true);
+    setActionNotice(null);
+    if (!customText) setComposerText('');
+
+    // 1. Write incoming message to Firebase Real-time store
+    await onSendMessage({
+      chatId: selectedChat.chatId,
+      text,
+      role: 'customer',
+      senderName: selectedChat.name,
+      source:
+        selectedChat.chatType === 'dispatch_group'
+          ? 'קבוצת סידור'
+          : 'WhatsApp נכנס',
+    });
+
+    const personaMatch = SIMULATOR_PERSONAS.find((p) =>
+      selectedChat.phone.includes(p.phone.slice(-9))
+    );
+
+    try {
+      const res = await fetch('/api/simulate-chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: text,
+          chatId: selectedChat.chatId,
+          isGroup: selectedChat.chatType === 'dispatch_group',
+          persona: personaMatch || {
+            id: selectedChat.chatId,
+            name: selectedChat.name,
+            phone: selectedChat.phone,
+            tier: selectedChat.tier,
+            comaxNumber: selectedChat.comaxNumber,
+            activeSite: selectedChat.activeSite,
+            notes: selectedChat.notes || '',
+          },
+          history: currentMessages.slice(-8).map((m) => ({
+            role: m.meta.role === 'customer' ? 'user' : 'assistant',
+            text: m.text,
+          })),
+          systemPrompt,
+          activeTools,
+          behaviorRules,
+          catalogSample: catalog,
+        }),
+      });
+
+      const data = await res.json();
+      if (res.ok) {
+        if (data.blocked) {
+          const reasonMessages: Record<string, string> = {
+            HAREL_HARD_BLOCK:
+              'חסימה הרמטית פעילה להראל (050-5227724): אפס הודעות יוצאות. הועבר דיווח שקט לראמי.',
+            GROUP_SILENCE:
+              'שקט מוחלט בקבוצת הסידור (@g.us): נועה מאזינה לנתונים ולא מגיבה בקבוצה.',
+            RAMI_TAKEOVER_ACTIVE:
+              'השתלטות ראמי פעילה בשיחה זו — נועה מושתקת עד לשחרור השליטה.',
+            READ_ONLY_MONITOR:
+              'מצב צפייה בלבד פעיל — נועה אינה מתערבת.',
+            PARALLEL_RAMI_ACTIVE:
+              'כתיבה מקבילית: נועה ראתה את הודעת ראמי הקודמת ואינה מתערבת.',
+            PARALLEL_WAIT_REQUEST:
+              'כתיבה מקבילית: הפונה לא ביקש עזרה ישירה מנועה — ממתין לראמי.',
+          };
+          const noticeText = reasonMessages[data.blockReason] || `נחסם מענה: ${data.blockReason}`;
+          await onSendMessage({
+            chatId: selectedChat.chatId,
+            text: noticeText,
+            role: 'system',
+            senderName: 'בקר בטיחות ומצב',
+            source: 'מנגנון הגנה',
+            blocked: true,
+            blockReason: data.blockReason,
+            trace: {
+              detectedTier: data.detectedTier || selectedChat.tier,
+              activeStage: data.blockReason || 'BLOCKED',
+              toolsTriggered: data.toolsTriggered || [],
+              guardrailsChecked: data.guardrailsChecked || [],
+              latencyMs: data.latencyMs || 15,
+              modelUsed: data.modelUsed || 'deterministic-guardrail',
+              blocked: true,
+              blockReason: data.blockReason,
+            },
+          });
+        } else if (data.reply) {
+          const matchedCard = catalog.find(
+            (c) => c.sku === data.matchedSku || data.reply.includes(c.sku)
+          );
+          await onSendMessage({
+            chatId: selectedChat.chatId,
+            text: data.reply,
+            role: 'noa',
+            senderName: 'נועה AI',
+            source: 'נועה AI',
+            productCard: matchedCard,
+            trace: {
+              detectedTier: data.detectedTier || selectedChat.tier,
+              activeStage: data.activeStage || 'ACTIVE',
+              recommendedTruck: data.recommendedTruck,
+              toolsTriggered: data.toolsTriggered || [],
+              guardrailsChecked: data.guardrailsChecked || [],
+              latencyMs: data.latencyMs || 420,
+              modelUsed: data.modelUsed || 'gemini-4-hydrogen',
+            },
+          });
+          onRecordTelemetry(data.latencyMs || 420);
+        }
+      } else {
+        throw new Error(data.message || 'fallback');
+      }
+    } catch {
+      if (
+        selectedChat.workMode === 'auto' &&
+        selectedChat.chatType === 'private' &&
+        !selectedChat.blocked
+      ) {
+        const fb = buildLocalFallbackReply(selectedChat, text);
+        await onSendMessage({
+          chatId: selectedChat.chatId,
+          text: fb.reply,
+          role: 'noa',
+          senderName: 'נועה AI',
+          source: 'נועה AI (גיבוי לוגי)',
+          productCard: fb.productCard,
+          trace: {
+            detectedTier: selectedChat.tier,
+            activeStage: 'LOCAL_FALLBACK',
+            recommendedTruck: fb.recommendedTruck,
+            toolsTriggered: fb.toolsTriggered,
+            guardrailsChecked: [
+              { rule: 'חסימת הראל וקבוצות', passed: true, detail: 'עבר בדיקת הגנה מקומית' },
+            ],
+            latencyMs: 38,
+            modelUsed: 'local-logic-fallback',
+          },
+        });
+      }
+    }
+
+    setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 80);
+    setIsSending(false);
+  };
+
+  const quickPrompts = selectedChat
+    ? SIMULATOR_PERSONAS.find((p) => selectedChat.phone.includes(p.phone.slice(-9)))?.quickPrompts || [
+        'צריך למחר 2 בלות סומסום ו-10 שקי מלט אפור',
+        'תראי לי פרטים על סיקה 107',
+        'אפשר תעודת משלוח בבקשה?',
+      ]
+    : [];
+
+  return (
+    <div className="space-y-4">
+      {/* Top Sync & Operator Context Strip */}
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <span className="font-semibold text-slate-900">WhatsApp Live Canvas</span>
+          <span className="text-slate-300" aria-hidden="true">|</span>
+          <span
+            className={`inline-flex items-center gap-1.5 font-medium ${
+              syncStatus.mode === 'connected_rtdb'
+                ? 'text-emerald-700'
+                : syncStatus.sseConnected
+                ? 'text-blue-700'
+                : 'text-amber-700'
+            }`}
+          >
+            <Radio className="w-3.5 h-3.5" />
+            <span>
+              {syncStatus.mode === 'connected_rtdb'
+                ? 'Firebase RTDB מסונכרן חי'
+                : syncStatus.sseConnected
+                ? 'Real-time SSE + גיבוי RTDB פעיל'
+                : 'מצב מטמון מקומי'}
+            </span>
+          </span>
+          <span className="text-slate-300 hidden sm:inline" aria-hidden="true">·</span>
+          <span className="text-slate-500 tabular-nums hidden sm:inline">
+            גרסת Hot Reload #{syncStatus.hotReloadRevision} · סונכרן {syncStatus.lastSyncedAt}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleSound}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              soundEnabled
+                ? 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                : 'bg-amber-50 text-amber-800 border-amber-200'
+            }`}
+          >
+            {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-blue-600" /> : <VolumeX className="w-3.5 h-3.5" />}
+            <span>{soundEnabled ? 'התראות שמע פעילות' : 'התראות מושתקות'}</span>
+          </button>
+        </div>
+      </div>
+
+      {actionNotice && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-2.5 text-xs text-amber-900 flex items-center justify-between gap-3">
+          <span>{actionNotice}</span>
+          <button
+            type="button"
+            onClick={() => setActionNotice(null)}
+            className="text-amber-700 hover:text-amber-950 font-semibold cursor-pointer"
+          >
+            סגור
+          </button>
+        </div>
+      )}
+
+      {/* Main 3-Column WhatsApp Live Workspace */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+        {/* Sidebar: Chats List + Search + Filters */}
+        <aside className="xl:col-span-3 bg-white border border-slate-200 rounded-xl flex flex-col h-[700px] overflow-hidden">
+          <div className="p-3.5 border-b border-slate-100 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold text-slate-900">שיחות פעילות וקבוצות</div>
+              <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                {unreadTotal > 0 ? `${unreadTotal} לא נקראו` : `${chats.length} שיחות`}
+              </span>
+            </div>
+
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="חיפוש שם, טלפון או טקסט..."
+                className="w-full pr-8 pl-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500"
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-1">
+              {FILTER_TABS.map((tab) => {
+                const active = filterMode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setFilterMode(tab.id)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      active
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+            {filteredChats.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">לא נמצאו שיחות התואמות לסינון.</div>
+            ) : (
+              filteredChats.map((chat) => {
+                const isSelected = selectedChat?.chatId === chat.chatId;
+                return (
+                  <button
+                    key={chat.chatId}
+                    type="button"
+                    onClick={() => handleSelectChat(chat)}
+                    className={`w-full text-right p-3.5 flex items-start gap-3 transition-colors cursor-pointer ${
+                      isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <div
+                      className={`w-10 h-10 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
+                        chat.chatType === 'dispatch_group'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : chat.blocked
+                          ? 'bg-red-100 text-red-800'
+                          : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {chat.chatType === 'dispatch_group' ? (
+                        <Users className="w-4 h-4" />
+                      ) : (
+                        getInitials(chat.name)
+                      )}
+                    </div>
+
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900 truncate">
+                          {chat.name}
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-400 tabular-nums shrink-0">
+                          {chat.lastMessageAt}
+                        </span>
+                      </div>
+
+                      <div className="text-[11px] text-slate-600 truncate">
+                        {chat.lastMessageText}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[11px] pt-0.5">
+                        <span className="text-slate-500 truncate">
+                          {chat.lastMessageSource} · {workModeShortLabel(chat.workMode)}
+                        </span>
+                        {chat.unreadCount > 0 && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-bold bg-emerald-600 text-white rounded-md tabular-nums shrink-0">
+                            {chat.unreadCount}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </aside>
+
+        {/* Center: Live WhatsApp Conversation Window */}
+        <section className="xl:col-span-6 bg-white border border-slate-200 rounded-xl flex flex-col h-[700px] overflow-hidden">
+          {selectedChat ? (
+            <>
+              {/* Chat Header */}
+              <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${
+                        selectedChat.chatType === 'dispatch_group'
+                          ? 'bg-emerald-600 text-white'
+                          : selectedChat.blocked
+                          ? 'bg-red-600 text-white'
+                          : 'bg-blue-600 text-white'
+                      }`}
+                    >
+                      {selectedChat.chatType === 'dispatch_group' ? (
+                        <Users className="w-4 h-4" />
+                      ) : (
+                        getInitials(selectedChat.name)
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 truncate">
+                        {selectedChat.name}
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-mono truncate tabular-nums" dir="ltr">
+                        {selectedChat.phone}
+                        {selectedChat.activeSite ? ` · ${selectedChat.activeSite}` : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => exportChatHistory(selectedChat, currentMessages, 'txt')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>ייצוא TXT</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => exportChatHistory(selectedChat, currentMessages, 'json')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>JSON</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Per-Chat Work Mode Controls */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {WORK_MODE_OPTIONS.map((opt) => {
+                      const active = selectedChat.workMode === opt.id;
+                      const isTakeover = opt.id === 'takeover';
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => handleModeChange(opt.id)}
+                          disabled={!operator.canTakeoverChat}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                            active
+                              ? isTakeover
+                                ? 'bg-amber-600 text-white border-amber-600'
+                                : 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt.icon}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {selectedChat.workMode === 'parallel' && (
+                    <select
+                      value={selectedChat.parallelRule}
+                      onChange={(e) =>
+                        onUpdateChatSettings(selectedChat.chatId, {
+                          parallelRule: e.target.value as ParallelInterventionRule,
+                        })
+                      }
+                      disabled={!operator.canTakeoverChat}
+                      className="text-[11px] bg-white border border-slate-300 rounded-lg px-2 py-1 text-slate-700 focus:outline-none focus:border-blue-500"
+                    >
+                      {PARALLEL_RULE_OPTIONS.map((rule) => (
+                        <option key={rule.id} value={rule.id}>
+                          {rule.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+
+              {/* Scrollable WhatsApp Stream */}
+              <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#F1F5F9]">
+                {currentMessages.map((msg) => {
+                  const isCustomer = msg.meta.role === 'customer';
+                  const isSystem = msg.meta.role === 'system';
+                  const isRami = msg.meta.role === 'rami';
+
+                  if (isSystem) {
+                    return (
+                      <div key={msg.id} className="flex justify-center">
+                        <div className="max-w-[90%] bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2 text-xs text-amber-900 space-y-1">
+                          <div className="flex items-center gap-1.5 font-semibold">
+                            <ShieldCheck className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                            <span>{msg.meta.sender}</span>
+                            <span className="text-[11px] font-mono text-amber-700 tabular-nums">
+                              · {msg.meta.timestamp}
+                            </span>
+                          </div>
+                          <div className="whitespace-pre-wrap">{msg.text}</div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={msg.id}
+                      className={`flex ${isCustomer ? 'justify-start' : 'justify-end'}`}
+                    >
+                      <div
+                        className={`max-w-[85%] rounded-xl px-4 py-2.5 text-xs leading-relaxed border ${
+                          isCustomer
+                            ? 'bg-white border-slate-200 text-slate-900'
+                            : isRami
+                            ? 'bg-[#DCF8C6] border-emerald-300 text-slate-900'
+                            : 'bg-[#EFF6FF] border-blue-200 text-slate-900'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-4 mb-1 text-[11px]">
+                          <span
+                            className={`font-semibold ${
+                              isCustomer
+                                ? 'text-slate-700'
+                                : isRami
+                                ? 'text-emerald-800'
+                                : 'text-blue-800'
+                            }`}
+                          >
+                            {msg.meta.sender} · {msg.meta.source}
+                          </span>
+                          {msg.meta.seenByNoa && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-blue-700">
+                              <Eye className="w-3 h-3" />
+                              <span>נראה ע״י נועה</span>
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="whitespace-pre-wrap">{msg.text}</div>
+
+                        {msg.productCard && (
+                          <div className="mt-2.5 p-2.5 bg-white border border-slate-200 rounded-lg space-y-2">
+                            <div className="flex items-start gap-2.5">
+                              {msg.productCard.imageUrl ? (
+                                <img
+                                  src={msg.productCard.imageUrl}
+                                  alt={msg.productCard.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-16 h-16 rounded-md object-cover border border-slate-200 shrink-0"
+                                />
+                              ) : (
+                                <div className="w-16 h-16 rounded-md bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                                  <ImageIcon className="w-4 h-4 text-slate-400" />
+                                </div>
+                              )}
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="font-semibold text-slate-900 text-xs">
+                                  {msg.productCard.name}
+                                </div>
+                                <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                  מק״ט {msg.productCard.sku} · {msg.productCard.unit}
+                                </div>
+                                {msg.productCard.youtubeUrl && (
+                                  <a
+                                    href={msg.productCard.youtubeUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-red-600 hover:underline pt-0.5"
+                                  >
+                                    <Youtube className="w-3 h-3" />
+                                    <span>סרטון הדרכה</span>
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-end gap-1.5 mt-1.5 text-[10px] text-slate-500 font-mono tabular-nums">
+                          <span>{msg.meta.timestamp}</span>
+                          {!isCustomer && (
+                            <>
+                              {msg.meta.readStatus === 'sent' && <Check className="w-3.5 h-3.5 text-slate-400" />}
+                              {msg.meta.readStatus === 'delivered' && (
+                                <CheckCheck className="w-3.5 h-3.5 text-slate-400" />
+                              )}
+                              {msg.meta.readStatus === 'read' && (
+                                <CheckCheck className="w-3.5 h-3.5 text-blue-600" />
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Dual Composer: Quick Scenarios + Send as Rami (Parallel/Takeover) OR Simulate Customer */}
+              <div className="p-3.5 border-t border-slate-200 bg-white space-y-2.5">
+                {quickPrompts.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {quickPrompts.slice(0, 3).map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        onClick={() => handleSimulateIncomingCustomer(q)}
+                        disabled={isSending}
+                        className="px-2.5 py-1 text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-blue-50 hover:border-blue-300 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        סמלץ נכנסת: {q}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <form onSubmit={handleSendAsRami} className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={composerText}
+                    onChange={(e) => setComposerText(e.target.value)}
+                    placeholder={
+                      selectedChat.chatType === 'dispatch_group'
+                        ? 'כתוב עדכון לקבוצת הסידור כראמי או סמלץ הודעה נכנסת...'
+                        : 'כתוב הודעה ידנית כראמי (במקביל לנועה) או סמלץ הודעת לקוח...'
+                    }
+                    className="flex-1 px-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500"
+                  />
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="submit"
+                      disabled={isSending || !composerText.trim() || !operator.canSendManual}
+                      title={!operator.canSendManual ? 'חסום בהרשאות RBAC' : 'שלח ידנית כראמי'}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {operator.canSendManual ? <Send className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                      <span>שלח כראמי (ידני)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSimulateIncomingCustomer()}
+                      disabled={isSending || !composerText.trim()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <Bot className="w-3.5 h-3.5" />
+                      <span>סמלץ נכנסת + נועה</span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </>
+          ) : (
+            <div className="p-8 text-center text-xs text-slate-500">בחר שיחה מהרשימה לצפייה וניהול.</div>
+          )}
+        </section>
+
+        {/* Right/End: Live Brain Trace & Guardrails Inspector */}
+        <aside className="xl:col-span-3 bg-white border border-slate-200 rounded-xl flex flex-col h-[700px] overflow-hidden">
+          <div className="px-4 py-3.5 border-b border-slate-100 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Cpu className="w-4 h-4 text-blue-600 shrink-0" />
+              <h3 className="text-xs font-semibold text-slate-900">
+                ניטור מוח מרכזי וכללים
+              </h3>
+            </div>
+            <span className="text-[11px] font-mono text-slate-400">noa_central_brain</span>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+            {selectedChat && (
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                  <User className="w-3.5 h-3.5 text-blue-600" />
+                  <span>פרופיל שיחה פעיל</span>
+                </div>
+                <div className="text-slate-700">סיווג: {selectedChat.tier}</div>
+                {selectedChat.comaxNumber && (
+                  <div className="font-mono text-slate-600 tabular-nums">
+                    קומקס: #{selectedChat.comaxNumber}
+                  </div>
+                )}
+                {selectedChat.activeSite && (
+                  <div className="text-slate-600">אתר: {selectedChat.activeSite}</div>
+                )}
+                {selectedChat.notes && (
+                  <div className="text-[11px] text-slate-500 pt-1 border-t border-slate-200/70">
+                    {selectedChat.notes}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                <span>בדיקות הגנה ומצב נועה</span>
+              </div>
+
+              <div className="space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600">מצב שיחה:</span>
+                  <span className="font-semibold text-slate-900">
+                    {selectedChat ? workModeShortLabel(selectedChat.workMode) : '-'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600">חסימת הראל (050-5227724):</span>
+                  <span className="text-emerald-700 font-semibold">אכיפה פעילה</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600">שקט בקבוצות (@g.us):</span>
+                  <span className="text-emerald-700 font-semibold">אכיפה פעילה</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-600">כללים מופעלים מהענן:</span>
+                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                    {behaviorRules.filter((r) => r.enabled).length}/{behaviorRules.length}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {latestTrace ? (
+              <>
+                {latestTrace.recommendedTruck && latestTrace.recommendedTruck !== 'none' && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold text-emerald-900">
+                      <Truck className="w-3.5 h-3.5" />
+                      <span>שיבוץ משאית מומלץ</span>
+                    </div>
+                    <div className="text-emerald-800">
+                      {latestTrace.recommendedTruck === 'hachmat'
+                        ? 'חכמת — מרצדס מנוף 615-41-002 (מ 572)'
+                        : 'עלי — איסוזו פלטה 651-51-701'}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <div className="font-semibold text-slate-800">
+                    כלים שהופעלו ({latestTrace.toolsTriggered.length})
+                  </div>
+                  {latestTrace.toolsTriggered.length === 0 ? (
+                    <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-500">
+                      אין הפעלת כלים בהודעה זו.
+                    </div>
+                  ) : (
+                    latestTrace.toolsTriggered.map((t, idx) => (
+                      <div
+                        key={`${t.name}-${idx}`}
+                        className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono font-semibold text-blue-700" dir="ltr">
+                            {t.name}
+                          </span>
+                          <span className="font-mono text-slate-400 tabular-nums">{t.latencyMs}ms</span>
+                        </div>
+                        <div className="text-slate-700">{t.resultSummary}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {latestTrace.guardrailsChecked.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-slate-800">אימות חוקי ברזל</div>
+                    {latestTrace.guardrailsChecked.map((g, i) => (
+                      <div
+                        key={i}
+                        className="p-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] flex items-start gap-2"
+                      >
+                        <AlertTriangle
+                          className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                            g.passed ? 'text-emerald-600' : 'text-red-600'
+                          }`}
+                        />
+                        <div>
+                          <div className="font-medium text-slate-900">{g.rule}</div>
+                          <div className="text-slate-500">{g.detail}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-500">
+                בחר שיחה עם מענה מוח מרכזי או סמלץ הודעה כדי לראות פירוט כלים בזמן אמת.
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+};
