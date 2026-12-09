@@ -1259,6 +1259,124 @@ app.listen(PORT, '0.0.0.0', () => {
   });
 }
 
-export function assembleFullServerCode(modules: CodeModuleBlock[]): string {
-  return modules.map((m) => m.code).join('\n\n');
+export function splitLoadedCodeIntoModules(
+  repairedCode: string,
+  fileName = 'noa_server_2.mjs'
+): CodeModuleBlock[] {
+  const lines = repairedCode.replace(/\r\n/g, '\n').split('\n');
+  const totalLines = lines.length;
+  if (totalLines === 0) return [];
+
+  // Detect major section headers (// ==== or /* ==== or // [Auto-Repair] or // ----------)
+  const splitIndices: number[] = [0];
+  for (let i = 1; i < totalLines; i++) {
+    const trimmed = lines[i].trim();
+    const prevTrimmed = lines[i - 1].trim();
+    const isMajorBanner =
+      /^\/\/\s*={10,}/.test(trimmed) ||
+      /^\/\*\s*={10,}/.test(trimmed) ||
+      /^\/\/\s*\[Auto-Repair\]/.test(trimmed);
+
+    // Avoid splitting on bottom border of a 3-line banner right after a top border
+    const lastSplit = splitIndices[splitIndices.length - 1];
+    if (isMajorBanner && i - lastSplit >= 18) {
+      // If previous line is blank or closing, include divider at start of new block
+      if (!/^\/\/\s*={10,}/.test(prevTrimmed)) {
+        splitIndices.push(i);
+      }
+    }
+  }
+
+  // If the file has very few section dividers and is large (>300 lines), split long spans into clean ~220-line blocks
+  const balancedSplits: number[] = [0];
+  for (let s = 1; s < splitIndices.length; s++) {
+    const prev = balancedSplits[balancedSplits.length - 1];
+    const curr = splitIndices[s];
+    if (curr - prev > 320) {
+      let cursor = prev + 220;
+      while (curr - cursor > 140) {
+        // Snap near a blank line or top-level function boundary if within +-30 lines
+        let best = cursor;
+        for (let probe = cursor - 25; probe <= Math.min(curr - 20, cursor + 25); probe++) {
+          if (/^(?:async\s+)?function\s+|^app\.(?:get|post|listen)\b/.test(lines[probe]?.trim() || '')) {
+            best = probe;
+            break;
+          }
+        }
+        balancedSplits.push(best);
+        cursor = best + 220;
+      }
+    }
+    balancedSplits.push(curr);
+  }
+
+  // Also ensure the tail isn't > 320 lines without breaks
+  const lastIdx = balancedSplits[balancedSplits.length - 1];
+  if (totalLines - lastIdx > 320) {
+    let cursor = lastIdx + 220;
+    while (totalLines - cursor > 140) {
+      let best = cursor;
+      for (let probe = cursor - 25; probe <= Math.min(totalLines - 20, cursor + 25); probe++) {
+        if (/^(?:async\s+)?function\s+|^app\.(?:get|post|listen)\b/.test(lines[probe]?.trim() || '')) {
+          best = probe;
+          break;
+        }
+      }
+      balancedSplits.push(best);
+      cursor = best + 220;
+    }
+  }
+
+  const blocks: CodeModuleBlock[] = [];
+  for (let b = 0; b < balancedSplits.length; b++) {
+    const startIdx = balancedSplits[b];
+    const endIdxExclusive = b + 1 < balancedSplits.length ? balancedSplits[b + 1] : totalLines;
+    const chunkLines = lines.slice(startIdx, endIdxExclusive);
+    const startLine = startIdx + 1;
+    const endLine = endIdxExclusive;
+
+    // Infer readable Hebrew/technical title from first meaningful comment/function in chunk
+    let title = `בלוק ${b + 1} (${fileName})`;
+    let subtitle = `שורות ${startLine}–${endLine} מתוך הקובץ הטעון`;
+    for (let k = 0; k < Math.min(8, chunkLines.length); k++) {
+      const t = chunkLines[k].trim();
+      if (t.includes('[Auto-Repair]')) {
+        title = 'בלוק אתחול Express + WhatsApp (הושלם אוטומטית)';
+        subtitle = 'הושלם ע"י מנוע התיקון הדטרמיניסטי למניעת קטיעת הרצה';
+        break;
+      }
+      if (t.startsWith('//') && !/^\/\/\s*=+$/.test(t)) {
+        const cleanComment = t.replace(/^\/\/\s*/, '').trim();
+        if (cleanComment.length > 3) {
+          title = cleanComment.slice(0, 64);
+          break;
+        }
+      }
+      const fnMatch = t.match(/^(?:async\s+)?function\s+([A-Za-z0-9_$]+)/);
+      if (fnMatch) {
+        title = `פונקציית ${fnMatch[1]}`;
+        break;
+      }
+    }
+
+    blocks.push({
+      id: `loaded_block_${b + 1}`,
+      order: b + 1,
+      title,
+      subtitle,
+      code: chunkLines.join('\n'),
+      startLine,
+      endLine,
+      isEdited: false,
+    });
+  }
+
+  return blocks;
+}
+
+export function assembleFullServerCode(
+  modules: CodeModuleBlock[],
+  joiner: '\n' | '\n\n' = '\n\n'
+): string {
+  return modules.map((m) => m.code).join(joiner);
 }

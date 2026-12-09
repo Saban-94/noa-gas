@@ -86,6 +86,27 @@ export interface SyntaxErrorItem {
   text: string;
 }
 
+export interface RepairActionItem {
+  id: string;
+  category: 'string' | 'template' | 'comment' | 'bracket' | 'expression' | 'boot';
+  line?: number;
+  column?: number;
+  addedSnippet: string;
+  description: string;
+}
+
+export interface AutoRepairResult {
+  originalCode: string;
+  repairedCode: string;
+  wasRepaired: boolean;
+  repairs: RepairActionItem[];
+  rawErrorsBeforeRepair: SyntaxErrorItem[];
+  appendedBootBlocks: {
+    addedExpressListen: boolean;
+    addedWhatsAppBoot: boolean;
+  };
+}
+
 export interface SyntaxValidationResult {
   valid: boolean;
   errors: SyntaxErrorItem[];

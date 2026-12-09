@@ -515,6 +515,27 @@ async function startServer() {
     }
   });
 
+  // 1b. Fetch attached noa_server_2_988b76d9.mjs so user can load & test Auto-Repair in 1 click
+  app.get('/api/attached-server-file', (_req, res) => {
+    const filePath = path.join(__dirname, 'public', 'assets', 'aistudio', 'noa_server_2_988b76d9.mjs');
+    try {
+      if (!fs.existsSync(filePath)) {
+        return res.status(404).json({ ok: false, error: 'הקובץ המצורף לא נמצא בדיסק' });
+      }
+      const content = fs.readFileSync(filePath, 'utf8');
+      return res.json({
+        ok: true,
+        fileName: 'noa_server_2_988b76d9.mjs',
+        content,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'שגיאה בקריאת הקובץ',
+      });
+    }
+  });
+
   // 2. Live Google Apps Script (doGet) Probe (uses server .env token automatically if omitted)
   app.post('/api/gas-probe', async (req, res) => {
     const env = getMergedServerEnv();

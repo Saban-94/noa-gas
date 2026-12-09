@@ -16,7 +16,9 @@ import {
   INITIAL_TRUCKS,
 } from './data/initialServerData';
 import {
+  AutoRepairResult,
   CatalogProduct,
+  CodeModuleBlock,
   FileDiagnosticReport,
   GasActionStatus,
   GeminiKeyMetric,
@@ -26,7 +28,12 @@ import {
   ServerToolDef,
   StudioTab,
 } from './types/studio';
-import { assembleFullServerCode, buildServerModules } from './utils/serverCodeBuilder';
+import {
+  assembleFullServerCode,
+  buildServerModules,
+  splitLoadedCodeIntoModules,
+} from './utils/serverCodeBuilder';
+import { autoRepairServerCode } from './utils/autoRepairEngine';
 import { validateJavaScriptSyntax } from './utils/syntaxValidator';
 import { analyzeUploadedFile } from './utils/fileAnalyzer';
 import { ServerCodeCanvas } from './components/ServerCodeCanvas';
@@ -96,7 +103,7 @@ function maskApiKey(key: string): string {
 }
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<StudioTab>('metrics');
+  const [activeTab, setActiveTab] = useState<StudioTab>('canvas');
 
   const [env, setEnv] = useState<ParsedEnvConfig>(() => {
     try {
@@ -132,6 +139,12 @@ export function App() {
   });
 
   const [moduleOverrides, setModuleOverrides] = useState<Record<string, string>>({});
+  const [loadedServerFile, setLoadedServerFile] = useState<{
+    fileName: string;
+    initialRepair: AutoRepairResult;
+    blocks: CodeModuleBlock[];
+    blockOverrides: Record<string, string>;
+  } | null>(null);
   const [dedupeGeminiKeys, setDedupeGeminiKeys] = useState<boolean>(true);
   const [reports, setReports] = useState<FileDiagnosticReport[]>(INITIAL_REPORTS);
 
@@ -285,18 +298,69 @@ export function App() {
     runFullConnect();
   }, [runFullConnect]);
 
-  const modules = useMemo(
-    () =>
-      buildServerModules({
-        env,
-        tools,
-        dedupeGeminiKeys,
-        moduleOverrides,
-      }),
-    [env, tools, dedupeGeminiKeys, moduleOverrides]
+  const modules = useMemo(() => {
+    if (loadedServerFile) {
+      let currentLine = 1;
+      return loadedServerFile.blocks.map((block) => {
+        const override = loadedServerFile.blockOverrides[block.id];
+        const finalCode = typeof override === 'string' ? override : block.code;
+        const lineCount = finalCode.split('\n').length;
+        const startLine = currentLine;
+        const endLine = currentLine + lineCount - 1;
+        currentLine = endLine + 1;
+        return {
+          ...block,
+          code: finalCode,
+          startLine,
+          endLine,
+          isEdited: typeof override === 'string',
+        };
+      });
+    }
+
+    return buildServerModules({
+      env,
+      tools,
+      dedupeGeminiKeys,
+      moduleOverrides,
+    });
+  }, [loadedServerFile, env, tools, dedupeGeminiKeys, moduleOverrides]);
+
+  const rawAssembledCode = useMemo(
+    () => assembleFullServerCode(modules, loadedServerFile ? '\n' : '\n\n'),
+    [modules, loadedServerFile]
   );
 
-  const fullCode = useMemo(() => assembleFullServerCode(modules), [modules]);
+  const liveRepairPass = useMemo(
+    () => autoRepairServerCode(rawAssembledCode, { ensureBootBlock: true }),
+    [rawAssembledCode]
+  );
+
+  const autoRepair: AutoRepairResult = useMemo(() => {
+    if (!loadedServerFile) return liveRepairPass;
+
+    const combinedRepairs = [
+      ...loadedServerFile.initialRepair.repairs,
+      ...liveRepairPass.repairs,
+    ];
+    return {
+      originalCode: loadedServerFile.initialRepair.originalCode,
+      repairedCode: liveRepairPass.repairedCode,
+      wasRepaired: combinedRepairs.length > 0,
+      repairs: combinedRepairs,
+      rawErrorsBeforeRepair: loadedServerFile.initialRepair.rawErrorsBeforeRepair,
+      appendedBootBlocks: {
+        addedExpressListen:
+          loadedServerFile.initialRepair.appendedBootBlocks.addedExpressListen ||
+          liveRepairPass.appendedBootBlocks.addedExpressListen,
+        addedWhatsAppBoot:
+          loadedServerFile.initialRepair.appendedBootBlocks.addedWhatsAppBoot ||
+          liveRepairPass.appendedBootBlocks.addedWhatsAppBoot,
+      },
+    };
+  }, [loadedServerFile, liveRepairPass]);
+
+  const fullCode = autoRepair.repairedCode;
   const validation = useMemo(
     () => validateJavaScriptSyntax(fullCode, modules.length),
     [fullCode, modules.length]
@@ -332,31 +396,13 @@ export function App() {
     return serverGeminiMetrics;
   }, [env.geminiKeys, serverGeminiMetrics, dedupeGeminiKeys, simRequestsCount, simAvgLatency]);
 
-  const handleCopyFullCode = async () => {
-    await navigator.clipboard.writeText(fullCode);
-    setHeaderCopied(true);
-    setTimeout(() => setHeaderCopied(false), 2000);
-  };
-
-  const handleDownloadFullCode = () => {
-    const blob = new Blob([fullCode], { type: 'text/javascript;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'noa_server_2.mjs';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleVerifyWithNode = async () => {
+  const verifyCodeWithServer = useCallback(async (codeToVerify: string, fallbackValid: boolean, fallbackErrors: Array<{ line: number; column: number; text: string }>) => {
     setNodeVerifyState({ status: 'checking', errors: [] });
     try {
       const res = await fetch('/api/validate-syntax', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: fullCode }),
+        body: JSON.stringify({ code: codeToVerify }),
       });
       const data = await res.json();
       if (data.valid) {
@@ -366,11 +412,99 @@ export function App() {
       }
     } catch {
       setNodeVerifyState({
-        status: validation.valid ? 'valid' : 'invalid',
-        errors: validation.errors,
+        status: fallbackValid ? 'valid' : 'invalid',
+        errors: fallbackErrors,
       });
     }
+  }, []);
+
+  const handleCopyFullCode = async () => {
+    await navigator.clipboard.writeText(fullCode);
+    setHeaderCopied(true);
+    setTimeout(() => setHeaderCopied(false), 2000);
   };
+
+  const handleRepairAndCopyAll = async () => {
+    const cleanRes = autoRepairServerCode(rawAssembledCode, { ensureBootBlock: true });
+    if (cleanRes.wasRepaired) {
+      if (loadedServerFile) {
+        const reSplit = splitLoadedCodeIntoModules(cleanRes.repairedCode, loadedServerFile.fileName);
+        setLoadedServerFile({
+          fileName: loadedServerFile.fileName,
+          initialRepair: {
+            ...cleanRes,
+            repairs: autoRepair.repairs,
+            rawErrorsBeforeRepair: autoRepair.rawErrorsBeforeRepair,
+          },
+          blocks: reSplit,
+          blockOverrides: {},
+        });
+      } else {
+        // Bake repair closers cleanly into the final block if user edited a module and broke syntax
+        const lastMod = modules[modules.length - 1];
+        if (lastMod && cleanRes.repairedCode.startsWith(rawAssembledCode.slice(0, Math.max(0, rawAssembledCode.length - 10)))) {
+          const addedTail = cleanRes.repairedCode.slice(rawAssembledCode.length);
+          if (addedTail) {
+            setModuleOverrides((prev) => ({
+              ...prev,
+              [lastMod.id]: (prev[lastMod.id] ?? lastMod.code) + addedTail,
+            }));
+          }
+        }
+      }
+    }
+
+    await navigator.clipboard.writeText(cleanRes.repairedCode);
+    setHeaderCopied(true);
+    setTimeout(() => setHeaderCopied(false), 2000);
+    verifyCodeWithServer(
+      cleanRes.repairedCode,
+      validation.valid,
+      validation.errors
+    );
+  };
+
+  const handleDownloadFullCode = () => {
+    const blob = new Blob([fullCode], { type: 'text/javascript;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = loadedServerFile?.fileName || 'noa_server_2.mjs';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleVerifyWithNode = async () => {
+    await verifyCodeWithServer(fullCode, validation.valid, validation.errors);
+  };
+
+  const handleLoadRawServerCode = useCallback(
+    (fileName: string, rawCode: string) => {
+      const repair = autoRepairServerCode(rawCode, { ensureBootBlock: true });
+      const blocks = splitLoadedCodeIntoModules(repair.repairedCode, fileName);
+      setLoadedServerFile({
+        fileName,
+        initialRepair: repair,
+        blocks,
+        blockOverrides: {},
+      });
+      const postValid = validateJavaScriptSyntax(repair.repairedCode, blocks.length);
+      verifyCodeWithServer(repair.repairedCode, postValid.valid, postValid.errors);
+    },
+    [verifyCodeWithServer]
+  );
+
+  const handleLoadAttachedServerFile = useCallback(async () => {
+    const res = await fetch('/api/attached-server-file');
+    if (res.ok) {
+      const data = await res.json();
+      if (data.ok && typeof data.content === 'string') {
+        handleLoadRawServerCode(data.fileName || 'noa_server_2_988b76d9.mjs', data.content);
+      }
+    }
+  }, [handleLoadRawServerCode]);
 
   const handleProbeGasAction = async (action: string) => {
     setGasActions((prev) =>
@@ -452,6 +586,9 @@ export function App() {
         const additions = analyzed.extractedTools.filter((t) => !names.has(t.name));
         return [...prev, ...additions];
       });
+    }
+    if (analyzed.report.fileType === 'server' && analyzed.autoRepairResult) {
+      handleLoadRawServerCode(fileName, content);
     }
     setReports((prev) => [analyzed.report, ...prev]);
     return analyzed.report;
@@ -575,22 +712,51 @@ export function App() {
               modules={modules}
               fullCode={fullCode}
               validation={validation}
+              autoRepair={autoRepair}
+              loadedFileName={loadedServerFile?.fileName || null}
               nodeVerifyState={nodeVerifyState}
               tools={tools}
               onCopyFull={handleCopyFullCode}
+              onRepairAndCopyAll={handleRepairAndCopyAll}
               onDownloadFull={handleDownloadFullCode}
               onVerifyWithNode={handleVerifyWithNode}
+              onLoadRawServerCode={handleLoadRawServerCode}
+              onLoadAttachedServerFile={handleLoadAttachedServerFile}
+              onResetToStudioTemplate={() => {
+                setLoadedServerFile(null);
+                setNodeVerifyState({ status: 'idle', errors: [] });
+              }}
               onUpdateModuleCode={(id, code) => {
                 setNodeVerifyState({ status: 'idle', errors: [] });
-                setModuleOverrides((p) => ({ ...p, [id]: code }));
+                if (loadedServerFile) {
+                  setLoadedServerFile((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          blockOverrides: { ...prev.blockOverrides, [id]: code },
+                        }
+                      : null
+                  );
+                } else {
+                  setModuleOverrides((p) => ({ ...p, [id]: code }));
+                }
               }}
               onResetModuleCode={(id) => {
                 setNodeVerifyState({ status: 'idle', errors: [] });
-                setModuleOverrides((p) => {
-                  const n = { ...p };
-                  delete n[id];
-                  return n;
-                });
+                if (loadedServerFile) {
+                  setLoadedServerFile((prev) => {
+                    if (!prev) return null;
+                    const nextOverrides = { ...prev.blockOverrides };
+                    delete nextOverrides[id];
+                    return { ...prev, blockOverrides: nextOverrides };
+                  });
+                } else {
+                  setModuleOverrides((p) => {
+                    const n = { ...p };
+                    delete n[id];
+                    return n;
+                  });
+                }
               }}
               onSaveTool={(tool) => {
                 setNodeVerifyState({ status: 'idle', errors: [] });

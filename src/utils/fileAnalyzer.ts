@@ -1,11 +1,14 @@
-import { FileDiagnosticReport, ParsedEnvConfig, ServerToolDef } from '../types/studio';
+import { AutoRepairResult, FileDiagnosticReport, ParsedEnvConfig, ServerToolDef } from '../types/studio';
 import { validateJavaScriptSyntax } from './syntaxValidator';
+import { autoRepairServerCode } from './autoRepairEngine';
 
 export interface AnalyzedUploadResult {
   report: FileDiagnosticReport;
   envPatch: Partial<ParsedEnvConfig>;
   promptUpdate?: string;
   extractedTools: ServerToolDef[];
+  repairedServerCode?: string;
+  autoRepairResult?: AutoRepairResult;
 }
 
 function parseEnvContent(raw: string): { envPatch: Partial<ParsedEnvConfig>; keysCount: number; duplicatesCount: number } {
@@ -133,27 +136,42 @@ export function analyzeUploadedFile(
       promptUpdate: content,
       extractedTools,
     };
-  } else {
+  }
+
+  let repairedServerCode: string | undefined;
+  let autoRepairResult: AutoRepairResult | undefined;
+
+  if (fileType !== 'env') {
     // JS / MJS analysis (noa_server_2.mjs, gas_connector.mjs, check_gas.mjs)
     const syntax = validateJavaScriptSyntax(content);
     if (!syntax.valid) {
-      detectedIssues.push(`שגיאת תחביר בקובץ המקור: ${syntax.errors[0]?.text || 'קוד קטוע / סוגר חסר'}`);
-      appliedFixes.push('בוצע שחזור וסגירה מלאה של כל הפונקציות במבנה המודולרי');
+      for (const e of syntax.errors.slice(0, 6)) {
+        detectedIssues.push(`שורה ${e.line}: ${e.text}`);
+      }
+    }
+
+    autoRepairResult = autoRepairServerCode(content, {
+      ensureBootBlock: fileType === 'server',
+    });
+    repairedServerCode = autoRepairResult.repairedCode;
+
+    if (autoRepairResult.repairs.length > 0) {
+      for (const r of autoRepairResult.repairs) {
+        appliedFixes.push(r.description);
+      }
     }
 
     if (fileType === 'server' && !content.includes('GET_CAPABLE_ACTIONS')) {
       detectedIssues.push('פונקציית callSabanBackend משתמשת ב-POST בלבד (ללא מנוע GET ל-GAS)');
-      appliedFixes.push('שודרג מודול 04 לחיבור GET ישיר מול doGet עם GAS_TOKEN וגיבוי POST');
+      appliedFixes.push('זמין שדרוג לחיבור GET ישיר מול doGet עם GAS_TOKEN וגיבוי POST');
     }
 
     if (fileType === 'server' && !/app\.listen\s*\(/.test(content)) {
       detectedIssues.push('חסרה סגירת נתיבי Express ו-app.listen בסוף הקובץ');
-      appliedFixes.push('הושלם מודול 07 עם נתיבי API ומאזין app.listen מלא');
     }
 
     if (fileType === 'server' && !content.includes('new Client(')) {
       detectedIssues.push('חסר אתחול whatsapp-web.js (clientNoa) ונתב הודעות נכנסות');
-      appliedFixes.push('הושלם אתחול clientNoa עם QR, הגנת @g.us וחסימת הראל');
     }
 
     // Extract GAS URL & Token if present inside JS
@@ -207,5 +225,7 @@ export function analyzeUploadedFile(
     },
     envPatch,
     extractedTools,
+    repairedServerCode,
+    autoRepairResult,
   };
 }

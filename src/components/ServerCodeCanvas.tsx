@@ -1,21 +1,25 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Code2,
   Copy,
   Download,
   Edit3,
+  FileCode2,
   Plus,
   RotateCcw,
   ShieldCheck,
-  AlertTriangle,
+  Sparkles,
   Trash2,
+  Upload,
   Wrench,
-  CheckCircle2,
 } from 'lucide-react';
 import {
+  AutoRepairResult,
   CodeModuleBlock,
   ServerToolDef,
   SyntaxValidationResult,
@@ -26,29 +30,50 @@ interface ServerCodeCanvasProps {
   modules: CodeModuleBlock[];
   fullCode: string;
   validation: SyntaxValidationResult;
+  autoRepair: AutoRepairResult;
+  loadedFileName: string | null;
   nodeVerifyState: {
     status: 'idle' | 'checking' | 'valid' | 'invalid';
     errors: Array<{ line: number; column: number; text: string }>;
   };
   tools: ServerToolDef[];
   onCopyFull: () => void;
+  onRepairAndCopyAll: () => void;
   onDownloadFull: () => void;
   onVerifyWithNode: () => void;
+  onLoadRawServerCode: (fileName: string, rawCode: string) => void;
+  onLoadAttachedServerFile: () => Promise<void>;
+  onResetToStudioTemplate: () => void;
   onUpdateModuleCode: (moduleId: string, code: string) => void;
   onResetModuleCode: (moduleId: string) => void;
   onSaveTool: (tool: ServerToolDef) => void;
   onDeleteTool: (toolId: string) => void;
 }
 
+const REPAIR_CATEGORY_LABEL: Record<string, string> = {
+  string: 'סגירת מחרוזת',
+  template: 'Template Literal',
+  comment: 'סגירת הערה',
+  bracket: 'איזון סוגריים (LIFO)',
+  expression: 'השלמת ביטוי קטוע',
+  boot: 'השלמת Express / WhatsApp',
+};
+
 export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
   modules,
   fullCode,
   validation,
+  autoRepair,
+  loadedFileName,
   nodeVerifyState,
   tools,
   onCopyFull,
+  onRepairAndCopyAll,
   onDownloadFull,
   onVerifyWithNode,
+  onLoadRawServerCode,
+  onLoadAttachedServerFile,
+  onResetToStudioTemplate,
   onUpdateModuleCode,
   onResetModuleCode,
   onSaveTool,
@@ -65,7 +90,15 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
   });
   const [editingModuleId, setEditingModuleId] = useState<string | null>(null);
   const [copiedModuleId, setCopiedModuleId] = useState<string | null>(null);
-  const [copiedFull, setCopiedFull] = useState(false);
+  const [copiedRepaired, setCopiedRepaired] = useState(false);
+
+  // Direct .mjs Upload / Paste Auto-Repair state
+  const [pasteFileName, setPasteFileName] = useState('noa_server_2.mjs');
+  const [pasteDraft, setPasteDraft] = useState('');
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [isLoadingAttached, setIsLoadingAttached] = useState(false);
+  const [showRepairedPreview, setShowRepairedPreview] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Tool Builder form state
   const [editingToolId, setEditingToolId] = useState<string | null>(null);
@@ -89,10 +122,34 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
     setTimeout(() => setCopiedModuleId(null), 1800);
   };
 
-  const handleCopyAll = () => {
-    onCopyFull();
-    setCopiedFull(true);
-    setTimeout(() => setCopiedFull(false), 2000);
+  const handleRepairAndCopyClick = () => {
+    onRepairAndCopyAll();
+    setCopiedRepaired(true);
+    setTimeout(() => setCopiedRepaired(false), 2200);
+  };
+
+  const handleFileInput = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    const content = await file.text();
+    onLoadRawServerCode(file.name, content);
+    setPasteDraft('');
+  };
+
+  const handlePasteAnalyze = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pasteDraft.trim()) return;
+    onLoadRawServerCode(pasteFileName.trim() || 'noa_server_2.mjs', pasteDraft);
+    setPasteDraft('');
+  };
+
+  const handleLoadAttachedClick = async () => {
+    setIsLoadingAttached(true);
+    try {
+      await onLoadAttachedServerFile();
+    } finally {
+      setIsLoadingAttached(false);
+    }
   };
 
   const handleEditToolLoad = (tool: ServerToolDef) => {
@@ -172,21 +229,19 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
     resetToolForm();
   };
 
-  const isOverallValid =
-    validation.valid &&
-    (nodeVerifyState.status !== 'invalid');
+  const isOverallValid = validation.valid && nodeVerifyState.status !== 'invalid';
 
   return (
     <div className="space-y-6">
-      {/* Top Action & Live Syntax Validator Bar */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5">
+      {/* 1. Live Syntax Validation & Auto-Repair Sanitizer Card */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="space-y-1.5">
             <div className="flex items-center gap-3 flex-wrap">
               {isOverallValid ? (
                 <div className="inline-flex items-center gap-2 text-emerald-700 font-semibold text-sm">
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>Syntax OK — מוכן להרצה ב-Node.js</span>
+                  <span>Syntax OK — הקוד נקי מ-SyntaxError ומוכן להרצה ב-Node.js</span>
                 </div>
               ) : (
                 <div className="inline-flex items-center gap-2 text-red-700 font-semibold text-sm">
@@ -197,28 +252,39 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
 
               {nodeVerifyState.status === 'valid' && (
                 <span className="text-xs font-medium text-emerald-700">
-                  · אומת ע״י מפרסר esbuild/Node ESM
+                  · אומת ע״י מפרסר esbuild / Node ESM
+                </span>
+              )}
+
+              {autoRepair.wasRepaired && isOverallValid && (
+                <span className="text-xs font-medium text-blue-700">
+                  · תוקן אוטומטית ({autoRepair.repairs.length} תיקונים דטרמיניסטיים)
                 </span>
               )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums">
-              <span>קובץ יעד: noa_server_2.mjs</span>
+              <span>
+                מקור פעיל:{' '}
+                <strong className="font-semibold text-slate-900" dir="ltr">
+                  {loadedFileName || 'noa_server_2.mjs (תבנית הסטודיו)'}
+                </strong>
+              </span>
               <span aria-hidden="true">·</span>
               <span>{validation.stats.lines} שורות</span>
               <span aria-hidden="true">·</span>
               <span>{fullCode.length.toLocaleString()} תווים</span>
               <span aria-hidden="true">·</span>
-              <span className={validation.stats.hasGetGasConnector ? 'text-emerald-700 font-medium' : 'text-amber-700'}>
-                חיבור GET ל-GAS: {validation.stats.hasGetGasConnector ? 'פעיל' : 'חסר'}
-              </span>
-              <span aria-hidden="true">·</span>
               <span className={validation.stats.hasAppListen ? 'text-emerald-700 font-medium' : 'text-red-700'}>
-                app.listen: {validation.stats.hasAppListen ? 'סגור ותקין' : 'חסר'}
+                app.listen: {validation.stats.hasAppListen ? 'קיים ותקין' : 'חסר'}
               </span>
               <span aria-hidden="true">·</span>
-              <span className={validation.stats.hasHarelBlock && validation.stats.hasGroupSilence ? 'text-emerald-700 font-medium' : 'text-red-700'}>
-                הגנות הראל וקבוצות: {validation.stats.hasHarelBlock && validation.stats.hasGroupSilence ? 'מאומת' : 'חסר'}
+              <span className={validation.stats.hasWhatsAppBoot ? 'text-emerald-700 font-medium' : 'text-amber-700'}>
+                אתחול WhatsApp: {validation.stats.hasWhatsAppBoot ? 'קיים ותקין' : 'חסר'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className={validation.stats.hasHarelBlock && validation.stats.hasGroupSilence ? 'text-emerald-700 font-medium' : 'text-amber-700'}>
+                הגנות הראל וקבוצות: {validation.stats.hasHarelBlock && validation.stats.hasGroupSilence ? 'מאומת' : 'נדרשת בדיקה'}
               </span>
             </div>
           </div>
@@ -228,7 +294,7 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
               type="button"
               onClick={onVerifyWithNode}
               disabled={nodeVerifyState.status === 'checking'}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
             >
               <ShieldCheck className="w-4 h-4 text-blue-600" />
               <span>{nodeVerifyState.status === 'checking' ? 'מאמת תחביר...' : 'אמת תחביר Node.js'}</span>
@@ -237,26 +303,108 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
             <button
               type="button"
               onClick={onDownloadFull}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-4 h-4 text-slate-600" />
-              <span>הורד כקובץ .mjs</span>
+              <span>הורד .mjs תקין</span>
             </button>
 
             <button
               type="button"
-              onClick={handleCopyAll}
+              onClick={handleRepairAndCopyClick}
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {copiedFull ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedFull ? 'הקובץ המלא הועתק!' : 'העתק קובץ שרת מלא (100%)'}</span>
+              {copiedRepaired ? <Check className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
+              <span>{copiedRepaired ? 'תוקן והועתק (100%)!' : 'תקן הכל והעתק קובץ תקין'}</span>
             </button>
           </div>
         </div>
 
-        {/* Display Syntax Errors if any */}
+        {/* Live Deterministic Auto-Repair Report inside Syntax Validation card */}
+        <div
+          className={`rounded-lg border p-4 space-y-2.5 ${
+            autoRepair.wasRepaired
+              ? isOverallValid
+                ? 'bg-emerald-50/70 border-emerald-200'
+                : 'bg-amber-50 border-amber-200'
+              : 'bg-slate-50 border-slate-200'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+              <Sparkles className={`w-4 h-4 shrink-0 ${autoRepair.wasRepaired ? 'text-emerald-600' : 'text-blue-600'}`} />
+              <span>
+                דוח בדיקת תחביר ותיקון אוטומטי (Auto-Repair & Syntax Sanitizer)
+              </span>
+            </div>
+            <div className="flex items-center gap-3 text-xs tabular-nums">
+              {autoRepair.rawErrorsBeforeRepair.length > 0 && (
+                <span className="text-amber-800 font-medium">
+                  אותרו {autoRepair.rawErrorsBeforeRepair.length} קטיעות/שגיאות במקור
+                </span>
+              )}
+              <span className={isOverallValid ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
+                {isOverallValid ? 'מצב נוכחי: 0 שגיאות תחביר' : `${validation.errors.length + nodeVerifyState.errors.length} שגיאות שנותרו`}
+              </span>
+              {autoRepair.wasRepaired && (
+                <button
+                  type="button"
+                  onClick={() => setShowRepairedPreview((v) => !v)}
+                  className="text-blue-700 hover:underline font-medium cursor-pointer"
+                >
+                  {showRepairedPreview ? 'הסתר תצוגת סוף הקובץ' : 'הצג סוף הקובץ המתוקן'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {autoRepair.repairs.length > 0 ? (
+            <ul className="space-y-1.5 pt-1">
+              {autoRepair.repairs.map((item) => (
+                <li
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white/90 border border-emerald-200/80 rounded-md px-3 py-2"
+                >
+                  <div className="flex items-center gap-2 text-slate-800">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span className="font-medium text-emerald-900">
+                      [{REPAIR_CATEGORY_LABEL[item.category] || item.category}]
+                    </span>
+                    <span>{item.description}</span>
+                  </div>
+                  <code
+                    dir="ltr"
+                    className="font-mono text-[11px] bg-slate-100 text-slate-800 px-2 py-0.5 rounded border border-slate-200 shrink-0"
+                  >
+                    {item.addedSnippet}
+                  </code>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-xs text-slate-600">
+              הקובץ שלם תחבירית — כל המחרוזות, תבניות הטקסט (${'{...}'}), הסוגריים (`{'{'}`, `(`, `[`) ובלוק ההרצה (`app.listen` + WhatsApp) סגורים ומאוזנים.
+            </p>
+          )}
+
+          {showRepairedPreview && (
+            <div className="pt-2">
+              <div className="text-[11px] font-medium text-slate-600 mb-1">
+                תצוגת 35 השורות האחרונות בקובץ המתוקן (מוכן להרצה):
+              </div>
+              <pre
+                dir="ltr"
+                className="text-[11px] code-font bg-white border border-slate-200 rounded-lg p-3 overflow-x-auto max-h-60 studio-scroll text-slate-800"
+              >
+                {fullCode.split('\n').slice(-35).join('\n')}
+              </pre>
+            </div>
+          )}
+        </div>
+
+        {/* Display remaining syntax errors if any */}
         {(!validation.valid || nodeVerifyState.status === 'invalid') && (
-          <div className="mt-4 p-3.5 bg-red-50 border border-red-200 rounded-lg space-y-1">
+          <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg space-y-1">
             {[...validation.errors, ...nodeVerifyState.errors].map((err, idx) => (
               <div key={idx} className="text-xs text-red-800 flex items-center gap-2 tabular-nums">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-red-600" />
@@ -269,12 +417,133 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
         )}
       </section>
 
-      {/* Main Split: Code Modules Canvas + Tool Builder */}
+      {/* 2. Direct .mjs Input Bar (Drag/Drop + Upload + Paste -> Instant Auto-Repair) */}
+      <section
+        onDragOver={(e) => {
+          e.preventDefault();
+          setIsDraggingFile(true);
+        }}
+        onDragLeave={() => setIsDraggingFile(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDraggingFile(false);
+          handleFileInput(e.dataTransfer.files);
+        }}
+        className={`bg-white border rounded-xl p-5 transition-colors space-y-4 ${
+          isDraggingFile ? 'border-blue-500 bg-blue-50/40' : 'border-slate-200'
+        }`}
+      >
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              טעינה או הדבקה של קובץ שרת (.mjs) לתיקון תחביר אוטומטי בקנבס
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              גרור לכאן קובץ <code dir="ltr" className="font-mono">.mjs</code> או הדבק קוד שנקטע — המנוע יסגור אוטומטית מחרוזות פתוחות, סוגריים (<code dir="ltr">{'{'} ( [</code>) ובלוק <code dir="ltr">app.listen</code> + WhatsApp לפני ההצגה וההעתקה.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".mjs,.js,.txt"
+              onChange={(e) => {
+                handleFileInput(e.target.files);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>העלה קובץ .mjs מהמחשב</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLoadAttachedClick}
+              disabled={isLoadingAttached}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-slate-600" />
+              <span>{isLoadingAttached ? 'טוען...' : 'טען noa_server_2_988b76d9.mjs מהשרת'}</span>
+            </button>
+
+            {loadedFileName && (
+              <button
+                type="button"
+                onClick={onResetToStudioTemplate}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>חזור לתבנית הסטודיו (7 מודולים)</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <form onSubmit={handlePasteAnalyze} className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <input
+              dir="ltr"
+              type="text"
+              value={pasteFileName}
+              onChange={(e) => setPasteFileName(e.target.value)}
+              placeholder="noa_server_2.mjs"
+              className="sm:w-56 px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500"
+            />
+            <span className="text-xs text-slate-500">
+              הדבק כאן תוכן קובץ שרת מלא או קטוע (לדוגמה: קובץ שנקטע בשורה 1032 או בתוך מחרוזת פתוחה):
+            </span>
+          </div>
+
+          <textarea
+            dir="ltr"
+            spellCheck={false}
+            rows={4}
+            value={pasteDraft}
+            onChange={(e) => setPasteDraft(e.target.value)}
+            onPaste={(e) => {
+              const pasted = e.clipboardData.getData('text');
+              if (pasted && pasted.length > 80) {
+                // Allow immediate paste preview, user can click button or it updates cleanly
+                setPasteDraft(pasted);
+              }
+            }}
+            placeholder="// הדבק כאן את קוד השרת (.mjs) — המערכת תתקן אוטומטית כל מחרוזת פתוחה, סוגריים חסרים ו-app.listen..."
+            className="w-full code-font text-xs bg-slate-50 text-slate-900 border border-slate-200 rounded-lg p-3 focus:outline-none focus:bg-white focus:border-blue-500 studio-scroll"
+          />
+
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={onCopyFull}
+              className="text-xs text-slate-500 hover:text-slate-800 underline cursor-pointer"
+            >
+              העתק קוד נוכחי מהקנבס ישירות
+            </button>
+            <button
+              type="submit"
+              disabled={!pasteDraft.trim()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>הפעל תיקון תחביר אוטומטי וטען לקנבס</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* 3. Main Split: Code Modules Canvas + Tool Builder */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Modules List (8 cols) */}
         <div className="xl:col-span-8 space-y-4">
           {modules.map((mod) => {
-            const isExpanded = expandedModules[mod.id] ?? false;
+            const isExpanded = expandedModules[mod.id] ?? (mod.id.startsWith('loaded_block_') ? mod.order >= modules.length - 1 : false);
             const isEditing = editingModuleId === mod.id;
             const isCopied = copiedModuleId === mod.id;
             const codeLines = mod.code.split('\n');
@@ -291,7 +560,7 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
                     className="flex items-start gap-3 text-right cursor-pointer group"
                   >
                     <span className="mt-0.5 text-xs font-mono font-semibold text-blue-600 tabular-nums shrink-0">
-                      0{mod.order}.
+                      {String(mod.order).padStart(2, '0')}.
                     </span>
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
