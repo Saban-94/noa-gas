@@ -4,6 +4,7 @@ import {
   Check,
   CloudCog,
   Copy,
+  Download,
   FolderSync,
   MessageSquare,
   Radio,
@@ -262,9 +263,14 @@ export function App() {
       if (snapRes.ok) {
         const snap = await snapRes.json();
         if (snap.config) {
+          const nonEmptyConfig = Object.fromEntries(
+            Object.entries(snap.config as Record<string, unknown>).filter(
+              ([, v]) => v !== '' && v !== null && v !== undefined
+            )
+          );
           setEnv((prev) => ({
             ...prev,
-            ...snap.config,
+            ...nonEmptyConfig,
           }));
         }
         if (snap.secretsConfigured) {
@@ -780,6 +786,15 @@ export function App() {
                 <option value="unauthorized">משתמש לא מורשה (בדיקת RBAC)</option>
               </select>
             </div>
+
+            <a
+              href="/api/skill-download"
+              download="noa-gas-architect-SKILL.md"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5 text-blue-600" />
+              <span>הורד קובץ Skill (.md)</span>
+            </a>
 
             <button
               type="button"

@@ -38,32 +38,41 @@ function parseDotEnvFile(filePath: string): Record<string, string> {
 
 function getMergedServerEnv(): Record<string, string> {
   const fromAttached = parseDotEnvFile(ATTACHED_ENV_PATH);
+  const fromRootEnv = parseDotEnvFile(path.join(__dirname, '.env'));
+  const readVar = (key: string, fallback = '') =>
+    process.env[key] || fromRootEnv[key] || fromAttached[key] || fallback;
+
   return {
     ...fromAttached,
+    ...fromRootEnv,
     ...Object.fromEntries(
       Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
     ),
-    // Keep attached Noa-specific vars if process.env doesn't override them
-    GAS_EXEC_URL: process.env.GAS_EXEC_URL || fromAttached.GAS_EXEC_URL || '',
-    WA_TOKEN: process.env.WA_TOKEN || fromAttached.WA_TOKEN || '',
-    HUB_URL: process.env.HUB_URL || fromAttached.HUB_URL || '',
-    HUB_TOKEN: process.env.HUB_TOKEN || fromAttached.HUB_TOKEN || '',
-    APPS_SCRIPT_URL: process.env.APPS_SCRIPT_URL || fromAttached.APPS_SCRIPT_URL || '',
-    APPS_SCRIPT_TOKEN: process.env.APPS_SCRIPT_TOKEN || fromAttached.APPS_SCRIPT_TOKEN || '',
-    FIREBASE_RTDB_URL: process.env.FIREBASE_RTDB_URL || fromAttached.FIREBASE_RTDB_URL || '',
-    MAKE_WEBHOOK_URL: process.env.MAKE_WEBHOOK_URL || fromAttached.MAKE_WEBHOOK_URL || '',
-    UNIFIED_SPREADSHEET_ID: process.env.UNIFIED_SPREADSHEET_ID || fromAttached.UNIFIED_SPREADSHEET_ID || '',
-    DELIVERY_AUDIT_SPREADSHEET_ID:
-      process.env.DELIVERY_AUDIT_SPREADSHEET_ID || fromAttached.DELIVERY_AUDIT_SPREADSHEET_ID || '',
-    DISPATCH_GROUP_ID: process.env.DISPATCH_GROUP_ID || fromAttached.DISPATCH_GROUP_ID || '',
-    OWNER_PHONE: process.env.OWNER_PHONE || fromAttached.OWNER_PHONE || '',
-    RAMI_PHONES: process.env.RAMI_PHONES || fromAttached.RAMI_PHONES || '',
-    HAREL_PHONES: process.env.HAREL_PHONES || fromAttached.HAREL_PHONES || '',
-    MOM_PHONES: process.env.MOM_PHONES || fromAttached.MOM_PHONES || '',
-    CHAMELEON_PHONES: process.env.CHAMELEON_PHONES || fromAttached.CHAMELEON_PHONES || '',
-    AGENT_HOURS: process.env.AGENT_HOURS || fromAttached.AGENT_HOURS || '',
-    AGENT_FULL_DAYS: process.env.AGENT_FULL_DAYS || fromAttached.AGENT_FULL_DAYS || '',
-    NOA_GEMINI_API_KEY: fromAttached.GEMINI_API_KEY || process.env.GEMINI_API_KEY || '',
+    PORT: readVar('PORT', '3001'),
+    BRIDGE_PORT: readVar('BRIDGE_PORT', DEFAULT_ENV_CONFIG.bridgePort),
+    GAS_EXEC_URL: readVar('GAS_EXEC_URL', DEFAULT_ENV_CONFIG.gasExecUrl),
+    GAS_TOKEN: readVar('GAS_TOKEN', ''),
+    WA_TOKEN: readVar('WA_TOKEN', ''),
+    HUB_URL: readVar('HUB_URL', DEFAULT_ENV_CONFIG.hubUrl),
+    HUB_TOKEN: readVar('HUB_TOKEN', ''),
+    APPS_SCRIPT_URL: readVar('APPS_SCRIPT_URL', DEFAULT_ENV_CONFIG.workerProxyUrl),
+    APPS_SCRIPT_TOKEN: readVar('APPS_SCRIPT_TOKEN', ''),
+    FIREBASE_RTDB_URL: readVar('FIREBASE_RTDB_URL', DEFAULT_ENV_CONFIG.firebaseRtdbUrl),
+    MAKE_WEBHOOK_URL: readVar('MAKE_WEBHOOK_URL', DEFAULT_ENV_CONFIG.makeWebhookUrl),
+    UNIFIED_SPREADSHEET_ID: readVar('UNIFIED_SPREADSHEET_ID', DEFAULT_ENV_CONFIG.unifiedSpreadsheetId),
+    DELIVERY_AUDIT_SPREADSHEET_ID: readVar(
+      'DELIVERY_AUDIT_SPREADSHEET_ID',
+      DEFAULT_ENV_CONFIG.deliveryAuditSpreadsheetId
+    ),
+    DISPATCH_GROUP_ID: readVar('DISPATCH_GROUP_ID', DEFAULT_ENV_CONFIG.dispatchGroupId),
+    OWNER_PHONE: readVar('OWNER_PHONE', DEFAULT_ENV_CONFIG.ownerPhone),
+    RAMI_PHONES: readVar('RAMI_PHONES', DEFAULT_ENV_CONFIG.ramiPhones),
+    HAREL_PHONES: readVar('HAREL_PHONES', DEFAULT_ENV_CONFIG.harelPhones),
+    MOM_PHONES: readVar('MOM_PHONES', DEFAULT_ENV_CONFIG.momPhones),
+    CHAMELEON_PHONES: readVar('CHAMELEON_PHONES', DEFAULT_ENV_CONFIG.chameleonPhones),
+    AGENT_HOURS: readVar('AGENT_HOURS', DEFAULT_ENV_CONFIG.agentHours),
+    AGENT_FULL_DAYS: readVar('AGENT_FULL_DAYS', DEFAULT_ENV_CONFIG.agentFullDays),
+    NOA_GEMINI_API_KEY: fromAttached.GEMINI_API_KEY || fromRootEnv.GEMINI_API_KEY || process.env.GEMINI_API_KEY || '',
   };
 }
 
@@ -145,6 +154,7 @@ async function callGasGet(gasExecUrl: string, gasToken: string, action: string, 
 }
 
 import {
+  DEFAULT_ENV_CONFIG,
   DEFAULT_PROMPT_V71,
   INITIAL_ALERTS,
   INITIAL_BEHAVIOR_RULES,
@@ -420,10 +430,10 @@ async function startServer() {
     });
   });
 
-  // 0b. Download Clean Deduplicated .env (generated server-side from attached .env)
+  // 0b. Download Clean Deduplicated .env (generated server-side safely)
   app.get('/api/env-clean-download', (_req, res) => {
-    const env = parseDotEnvFile(ATTACHED_ENV_PATH);
-    const rawKeys = (env.GEMINI_API_KEY || '')
+    const env = getMergedServerEnv();
+    const rawKeys = (env.NOA_GEMINI_API_KEY || env.GEMINI_API_KEY || '')
       .split(',')
       .map((k) => k.trim())
       .filter(Boolean);
@@ -1482,6 +1492,25 @@ async function startServer() {
       cloudConfig: rtState.cloudConfig,
       takeoverChats,
     });
+  });
+
+  // 8. Download Full Architectural & Developer Continuation SKILL.md
+  app.get('/api/skill-download', (_req, res) => {
+    const skillPath = path.join(__dirname, 'public', 'skills', 'noa-gas-architect', 'SKILL.md');
+    try {
+      if (!fs.existsSync(skillPath)) {
+        return res.status(404).json({ ok: false, error: 'SKILL.md not found' });
+      }
+      const content = fs.readFileSync(skillPath, 'utf8');
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="noa-gas-architect-SKILL.md"');
+      return res.send(content);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to read SKILL.md',
+      });
+    }
   });
 
   if (process.env.NODE_ENV !== 'production') {

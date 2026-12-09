@@ -78,7 +78,15 @@ export const FilesEnvLoader: React.FC<FilesEnvLoaderProps> = ({
                   המערכת מאתרת קטיעות קוד, משדרגת קריאות GAS ל-GET, ומזהה כפילויות מפתחות אוטומטית.
                 </p>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <a
+                  href="/api/skill-download"
+                  download="noa-gas-architect-SKILL.md"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5 text-blue-600" />
+                  <span>הורד קובץ Skill (.md)</span>
+                </a>
                 <a
                   href="/api/env-clean-download"
                   download=".env"
