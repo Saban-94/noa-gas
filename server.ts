@@ -1481,16 +1481,213 @@ async function startServer() {
     });
   });
 
-  // 7. Local Server Hot-Reload Pull Endpoint (consumed by noa_server_2.mjs)
+  // 6b. Live WhatsApp Bridge Sync from noa_server_v2.mjs -> Canvas SSE + Firebase RTDB
+  app.post('/api/whatsapp-bridge/sync', async (req, res) => {
+    const {
+      chatId,
+      phone,
+      senderName,
+      text,
+      role = 'customer',
+      source,
+      chatType,
+      waMessageId,
+      readStatus,
+      acked,
+      blocked = false,
+      blockReason,
+      productCard,
+      trace,
+      tier,
+      comaxNumber,
+      activeSite,
+    } = req.body || {};
+
+    if (!chatId || !text || typeof text !== 'string') {
+      return res.status(400).json({ ok: false, error: 'MISSING_CHAT_OR_TEXT' });
+    }
+
+    const cleanChatId = String(chatId);
+    const cleanPhone = normalizeDigits(phone || cleanChatId.replace(/@.*/, ''));
+    const inferredChatType = chatType || (cleanChatId.includes('@g.us') ? 'dispatch_group' : 'private');
+    const nowTs = Date.now();
+    const nowLabel = formatNowILTime();
+    const msgId = waMessageId
+      ? `wa-${String(waMessageId).replace(/[^a-zA-Z0-9_-]/g, '').slice(-20)}-${nowTs.toString(36)}`
+      : `msg-${nowTs}-${Math.random().toString(36).slice(2, 6)}`;
+
+    let idx = rtState.chats.findIndex((c) => c.chatId === cleanChatId);
+    if (idx < 0) {
+      const isHarel = cleanPhone.includes('505227724');
+      const newChat: FirebaseChatRecord = {
+        chatId: cleanChatId,
+        phone: cleanPhone || cleanChatId,
+        name:
+          senderName && role === 'customer'
+            ? senderName
+            : inferredChatType === 'dispatch_group'
+            ? 'קבוצת סידור ח. סבן'
+            : cleanPhone || cleanChatId,
+        tier: isHarel
+          ? 'HAREL_BLOCKED'
+          : tier || (inferredChatType === 'dispatch_group' ? 'DISPATCH_GROUP' : 'NEW'),
+        ...(comaxNumber ? { comaxNumber } : {}),
+        ...(activeSite ? { activeSite } : {}),
+        chatType: inferredChatType,
+        unreadCount: role === 'customer' ? 1 : 0,
+        workMode: isHarel ? 'takeover' : inferredChatType === 'dispatch_group' ? 'readonly' : 'auto',
+        parallelRule: rtState.cloudConfig.defaultParallelRule || 'silent_when_rami_writes',
+        lastMessageText: text.trim(),
+        lastMessageAt: nowLabel,
+        lastMessageTs: nowTs,
+        lastMessageSource:
+          source || (role === 'noa' ? 'נועה AI' : role === 'rami' ? 'ראמי ידני' : 'WhatsApp חי'),
+        blocked: Boolean(isHarel || blocked),
+      };
+      rtState.chats = [newChat, ...rtState.chats];
+      idx = 0;
+    }
+
+    const chat = rtState.chats[idx];
+    const computedSource =
+      source ||
+      (role === 'rami'
+        ? chat.chatType === 'dispatch_group'
+          ? 'ראמי לקבוצת סידור'
+          : 'ראמי ידני'
+        : role === 'noa'
+        ? 'נועה AI'
+        : role === 'system'
+        ? 'מערכת הגנה'
+        : chat.chatType === 'dispatch_group'
+        ? 'קבוצת סידור'
+        : 'WhatsApp נכנס');
+
+    const existingList = rtState.messages[cleanChatId] || [];
+    const existingByWa = waMessageId
+      ? existingList.find((m) => m.meta.waMessageId && m.meta.waMessageId === waMessageId)
+      : undefined;
+
+    if (existingByWa) {
+      return res.json({ ok: true, deduplicated: true, message: existingByWa, chat });
+    }
+
+    const newMessage: FirebaseMessageRecord = {
+      id: msgId,
+      chatId: cleanChatId,
+      text: text.trim(),
+      meta: {
+        sender:
+          senderName ||
+          (role === 'rami' ? 'ראמי מסארווה' : role === 'noa' ? 'נועה AI' : role === 'system' ? 'מערכת' : chat.name),
+        role,
+        timestamp: nowLabel,
+        ts: nowTs,
+        readStatus: readStatus || (role === 'customer' ? 'delivered' : 'sent'),
+        acked: typeof acked === 'boolean' ? acked : role !== 'customer',
+        source: computedSource,
+        chatType: chat.chatType,
+        seenByNoa: role === 'rami' && chat.workMode === 'parallel',
+        blocked: Boolean(blocked),
+        ...(blockReason ? { blockReason } : {}),
+        ...(waMessageId ? { waMessageId } : {}),
+      },
+      ...(productCard ? { productCard } : {}),
+      ...(trace ? { trace } : {}),
+    };
+
+    rtState.messages[cleanChatId] = [...existingList, newMessage];
+
+    const updatedChat: FirebaseChatRecord = {
+      ...chat,
+      ...(tier && chat.tier === 'NEW' ? { tier } : {}),
+      ...(comaxNumber && !chat.comaxNumber ? { comaxNumber } : {}),
+      ...(activeSite && !chat.activeSite ? { activeSite } : {}),
+      lastMessageText: newMessage.text,
+      lastMessageAt: nowLabel,
+      lastMessageTs: nowTs,
+      lastMessageSource: computedSource,
+      unreadCount: role === 'customer' ? (chat.unreadCount || 0) + 1 : 0,
+    };
+    rtState.chats[idx] = updatedChat;
+    rtState.chats.sort((a, b) => b.lastMessageTs - a.lastMessageTs);
+
+    broadcastSse('message_added', { chatId: cleanChatId, message: newMessage, chat: updatedChat });
+
+    if (role === 'customer' && (updatedChat.blocked || cleanPhone.includes('505227724'))) {
+      pushAlert({
+        level: 'critical',
+        title: `WhatsApp חי: הודעה מהראל (נחסמה תגובה)`,
+        detail: newMessage.text.slice(0, 90),
+        chatId: cleanChatId,
+      });
+    } else if (role === 'customer') {
+      pushAlert({
+        level: 'info',
+        title: `WhatsApp חי מ-${updatedChat.name}`,
+        detail: newMessage.text.slice(0, 90),
+        chatId: cleanChatId,
+      });
+    }
+
+    const safeChatKey = cleanChatId.replace(/[.#$\[\]]/g, '_');
+    await syncFirebaseAndPersist(`messages/${safeChatKey}/${msgId}`, newMessage);
+    await syncFirebaseAndPersist(`chats/${safeChatKey}`, updatedChat);
+
+    return res.json({ ok: true, message: newMessage, chat: updatedChat });
+  });
+
+  app.post('/api/whatsapp-bridge/ack', async (req, res) => {
+    const { chatId, waMessageId, messageId, readStatus } = req.body || {};
+    if (!chatId || (!waMessageId && !messageId) || !readStatus) {
+      return res.status(400).json({ ok: false, error: 'MISSING_ACK_PARAMS' });
+    }
+    const cleanChatId = String(chatId);
+    const list = rtState.messages[cleanChatId];
+    if (!Array.isArray(list)) {
+      return res.status(404).json({ ok: false, error: 'CHAT_NOT_FOUND' });
+    }
+    const target = list.find(
+      (m) => (waMessageId && m.meta.waMessageId === waMessageId) || (messageId && m.id === messageId)
+    );
+    if (!target) {
+      return res.status(404).json({ ok: false, error: 'MESSAGE_NOT_FOUND' });
+    }
+
+    target.meta.readStatus = readStatus;
+    target.meta.acked = readStatus === 'delivered' || readStatus === 'read';
+    persistRealtimeState(rtState);
+    broadcastSse('message_status_updated', {
+      chatId: cleanChatId,
+      messageId: target.id,
+      readStatus,
+    });
+    return res.json({ ok: true, messageId: target.id, readStatus });
+  });
+
+  // 7. Local Server Hot-Reload Pull Endpoint (consumed by noa_server_v2.mjs)
   app.get('/api/hot-reload', (_req, res) => {
     const takeoverChats = rtState.chats
       .filter((c) => c.workMode === 'takeover' || c.workMode === 'readonly')
       .map((c) => ({ chatId: c.chatId, workMode: c.workMode }));
+    const chatModes = rtState.chats.map((c) => {
+      const msgs = rtState.messages[c.chatId] || [];
+      const lastRami = [...msgs].reverse().find((m) => m.meta.role === 'rami');
+      const lastCustomer = [...msgs].reverse().find((m) => m.meta.role === 'customer');
+      return {
+        chatId: c.chatId,
+        workMode: c.workMode,
+        parallelRule: c.parallelRule,
+        lastRamiTs: lastRami?.meta.ts || 0,
+        lastCustomerTs: lastCustomer?.meta.ts || 0,
+      };
+    });
     return res.json({
       ok: true,
       revision: rtState.hotReloadRevision,
       cloudConfig: rtState.cloudConfig,
       takeoverChats,
+      chatModes,
     });
   });
 
@@ -1509,6 +1706,25 @@ async function startServer() {
       return res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Failed to read SKILL.md',
+      });
+    }
+  });
+
+  // 9. Download Complete Rebuilt noa_server_v2.mjs
+  app.get('/api/server-v2-download', (_req, res) => {
+    const serverV2Path = path.join(__dirname, 'public', 'assets', 'aistudio', 'noa_server_v2.mjs');
+    try {
+      if (!fs.existsSync(serverV2Path)) {
+        return res.status(404).json({ ok: false, error: 'noa_server_v2.mjs not found' });
+      }
+      const content = fs.readFileSync(serverV2Path, 'utf8');
+      res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="noa_server_v2.mjs"');
+      return res.send(content);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to read noa_server_v2.mjs',
       });
     }
   });

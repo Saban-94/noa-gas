@@ -300,13 +300,22 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
               <span>{nodeVerifyState.status === 'checking' ? 'מאמת תחביר...' : 'אמת תחביר Node.js'}</span>
             </button>
 
+            <a
+              href="/api/server-v2-download"
+              download="noa_server_v2.mjs"
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-4 h-4" />
+              <span>הורד noa_server_v2.mjs המוכן</span>
+            </a>
+
             <button
               type="button"
               onClick={onDownloadFull}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-4 h-4 text-slate-600" />
-              <span>הורד .mjs תקין</span>
+              <span>הורד .mjs מהעורך</span>
             </button>
 
             <button

@@ -933,54 +933,100 @@ function normPhoneForApi(p) {
 const recentOutgoingTexts = new Set();
 function registerNoaOutgoingMessage(text) {
   if (!text) return;
-  const sig = String(text).slice(0, 60);
+  const sig = String(text).slice(0, 80);
   recentOutgoingTexts.add(sig);
-  setTimeout(() => recentOutgoingTexts.delete(sig), 15000);
+  setTimeout(() => recentOutgoingTexts.delete(sig), 20000);
 }
 
+const CANVAS_SYNC_URL = (process.env.CANVAS_SYNC_URL || 'http://localhost:3000').replace(/\\/$/, '');
+const liveMessagesBuffer = [];
+const liveChatStates = new Map();
 const takeoverChatModes = new Map();
 let cloudHotReloadRevision = 0;
 
-async function syncWhatsAppMessageToFirebase(chatId, messageObj) {
-  if (!FIREBASE_RTDB_URL || !chatId) return;
-  try {
-    const safeKey = String(chatId).replace(/[.#$\\[\\]]/g, '_');
-    const msgId = messageObj.id || ('msg_' + Date.now());
-    const base = FIREBASE_RTDB_URL.replace(/\\/$/, '');
-    await fetch(\`\${base}/messages/\${safeKey}/\${msgId}.json\`, {
-      method: 'PUT',
+function sanitizeFirebaseKey(key) {
+  return String(key || '').replace(/[.#$\\[\\]]/g, '_');
+}
+
+async function syncEventToCanvasAndFirebase(payload) {
+  if (!payload || !payload.chatId || !payload.text) return null;
+  const nowTs = Date.now();
+  const msgEntry = {
+    id: payload.waMessageId || ('msg_' + nowTs),
+    chatId: payload.chatId,
+    text: payload.text,
+    meta: {
+      sender: payload.senderName || payload.phone || payload.chatId,
+      role: payload.role || 'customer',
+      timestamp: nowIL().hm,
+      ts: nowTs,
+      readStatus: payload.readStatus || (payload.role === 'customer' ? 'delivered' : 'sent'),
+      acked: typeof payload.acked === 'boolean' ? payload.acked : payload.role !== 'customer',
+      source: payload.source || 'WhatsApp חי',
+      chatType: payload.chatType || (String(payload.chatId).includes('@g.us') ? 'dispatch_group' : 'private'),
+      waMessageId: payload.waMessageId,
+      blocked: Boolean(payload.blocked),
+      blockReason: payload.blockReason
+    }
+  };
+  liveMessagesBuffer.push(msgEntry);
+  if (liveMessagesBuffer.length > 250) liveMessagesBuffer.shift();
+  liveChatStates.set(payload.chatId, { chatId: payload.chatId, lastMessageText: payload.text, lastMessageTs: nowTs, lastRamiTs: payload.role === 'rami' ? nowTs : (liveChatStates.get(payload.chatId)?.lastRamiTs || 0) });
+
+  await Promise.allSettled([
+    fetch(\`\${CANVAS_SYNC_URL}/api/whatsapp-bridge/sync\`, {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(messageObj)
-    }).catch(() => {});
-  } catch (_) {}
+      body: JSON.stringify(payload)
+    }).catch(() => {}),
+    FIREBASE_RTDB_URL
+      ? fetch(\`\${FIREBASE_RTDB_URL.replace(/\\/$/, '')}/messages/\${sanitizeFirebaseKey(payload.chatId)}/\${sanitizeFirebaseKey(msgEntry.id)}.json\`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(msgEntry)
+        }).catch(() => {})
+      : Promise.resolve()
+  ]);
+  return msgEntry;
+}
+
+async function syncAckToCanvasAndFirebase(chatId, waMessageId, readStatus) {
+  if (!chatId || !waMessageId || !readStatus) return;
+  await fetch(\`\${CANVAS_SYNC_URL}/api/whatsapp-bridge/ack\`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chatId, waMessageId, readStatus })
+  }).catch(() => {});
 }
 
 function isChatTakeoverActive(chatId) {
-  const mode = takeoverChatModes.get(chatId);
+  const rec = takeoverChatModes.get(chatId);
+  const mode = typeof rec === 'string' ? rec : rec?.workMode;
   return mode === 'takeover' || mode === 'readonly';
 }
 
 function startCloudHotReloadPoller() {
-  const hotReloadUrl = process.env.NOA_STUDIO_HOT_RELOAD_URL || '';
-  if (!hotReloadUrl) return;
+  const hotReloadUrl = process.env.NOA_STUDIO_HOT_RELOAD_URL || \`\${CANVAS_SYNC_URL}/api/hot-reload\`;
   setInterval(async () => {
     try {
       const res = await fetch(hotReloadUrl);
       if (!res.ok) return;
       const data = await res.json();
-      if (data && data.ok && data.revision > cloudHotReloadRevision) {
-        cloudHotReloadRevision = data.revision;
-        if (data.cloudConfig && data.cloudConfig.systemPrompt) {
-          noaSystemPrompt = data.cloudConfig.systemPrompt;
+      if (data && data.ok) {
+        if (data.cloudConfig && data.cloudConfig.systemPrompt) noaSystemPrompt = data.cloudConfig.systemPrompt;
+        if (Array.isArray(data.chatModes)) {
+          takeoverChatModes.clear();
+          for (const item of data.chatModes) {
+            if (item && item.chatId) takeoverChatModes.set(item.chatId, item);
+          }
         }
-        takeoverChatModes.clear();
-        for (const item of (data.takeoverChats || [])) {
-          takeoverChatModes.set(item.chatId, item.workMode);
+        if (data.revision > cloudHotReloadRevision) {
+          cloudHotReloadRevision = data.revision;
+          console.log(\`🔄 Hot Reload #\${cloudHotReloadRevision} הוחל מהענן ללא אתחול\`);
         }
-        console.log(\`🔄 Hot Reload #\${cloudHotReloadRevision} הוחל מהענן ללא אתחול\`);
       }
     } catch (_) {}
-  }, 8000);
+  }, 6000);
 }
 
 async function sendAsNoa(jid, text) {
@@ -1000,10 +1046,17 @@ async function sendAsNoa(jid, text) {
   const activeClient = (typeof isNoaReady !== 'undefined' && isNoaReady && clientNoa) ? clientNoa : clientRami;
   if (!activeClient) throw new Error('אין מופע WhatsApp מחובר');
   const sent = await activeClient.sendMessage(jid, text, { sendSeen: false });
-  syncWhatsAppMessageToFirebase(jid, {
-    id: 'noa_' + Date.now(),
+  syncEventToCanvasAndFirebase({
+    chatId: jid,
+    phone: normPhoneForApi(jid),
+    senderName: 'נועה AI',
     text,
-    meta: { sender: 'נועה AI', role: 'noa', timestamp: nowIL().hm, readStatus: 'sent', acked: false, source: 'נועה AI', chatType: 'private' }
+    role: 'noa',
+    source: 'נועה AI',
+    chatType: 'private',
+    waMessageId: sent?.id?._serialized || ('noa_' + Date.now()),
+    readStatus: 'sent',
+    acked: false
   }).catch(() => {});
   return sent;
 }
@@ -1025,18 +1078,17 @@ async function handleCustomerAgentMessage(msg) {
   const text = String(msg.body || '').trim();
   if (!text) return;
 
-  syncWhatsAppMessageToFirebase(msg.from, {
-    id: 'in_' + Date.now(),
+  syncEventToCanvasAndFirebase({
+    chatId: msg.from,
+    phone,
+    senderName: phone,
     text,
-    meta: {
-      sender: phone,
-      role: 'customer',
-      timestamp: nowIL().hm,
-      readStatus: 'delivered',
-      acked: false,
-      source: String(msg.from || '').includes('@g.us') ? 'קבוצת סידור' : 'WhatsApp נכנס',
-      chatType: String(msg.from || '').includes('@g.us') ? 'dispatch_group' : 'private'
-    }
+    role: 'customer',
+    source: String(msg.from || '').includes('@g.us') ? 'קבוצת סידור' : 'WhatsApp נכנס',
+    chatType: String(msg.from || '').includes('@g.us') ? 'dispatch_group' : 'private',
+    waMessageId: msg.id?._serialized || ('in_' + Date.now()),
+    readStatus: 'delivered',
+    acked: true
   }).catch(() => {});
 
   if (String(msg.from || '').includes('@g.us')) {
@@ -1243,13 +1295,73 @@ let clientRami = null;
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
-    service: 'noa-server-2',
+    service: 'noa-server-v2',
     isNoaReady,
     toolsCount: Object.keys(BRAIN_TOOLS).length,
     geminiKeysCount: RAW_GEMINI_KEYS.length,
+    hotReloadRevision: cloudHotReloadRevision,
+    canvasSyncUrl: CANVAS_SYNC_URL,
     gasEndpoint: GAS_EXEC_URL,
     hubEndpoint: HUB_URL
   });
+});
+
+app.get('/api/status', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'noa-server-v2',
+    whatsappReady: isNoaReady,
+    hotReloadRevision: cloudHotReloadRevision,
+    bufferedMessagesCount: liveMessagesBuffer.length,
+    trackedChatsCount: liveChatStates.size,
+    tools: Object.keys(BRAIN_TOOLS)
+  });
+});
+
+app.get('/api/live-messages', (req, res) => {
+  const filterChatId = req.query.chatId ? String(req.query.chatId) : '';
+  const items = filterChatId ? liveMessagesBuffer.filter((m) => m.chatId === filterChatId) : liveMessagesBuffer;
+  res.json({ ok: true, count: items.length, messages: items.slice(-60) });
+});
+
+app.post('/api/send-manual', async (req, res) => {
+  try {
+    const { chatId, jid, text } = req.body || {};
+    const targetJid = String(chatId || jid || '').trim();
+    if (!targetJid || !text) return res.status(400).json({ ok: false, error: 'missing_chatId_or_text' });
+    if (isHarelBlocked(targetJid)) return res.status(403).json({ ok: false, error: 'HAREL_HARD_BLOCK' });
+    const activeClient = (typeof isNoaReady !== 'undefined' && isNoaReady && clientNoa) ? clientNoa : clientRami;
+    if (!activeClient) return res.status(503).json({ ok: false, error: 'whatsapp_not_ready' });
+    registerNoaOutgoingMessage(text);
+    const sent = await activeClient.sendMessage(targetJid, text, { sendSeen: false });
+    const waMessageId = sent?.id?._serialized || ('rami_' + Date.now());
+    await syncEventToCanvasAndFirebase({
+      chatId: targetJid,
+      phone: normPhoneForApi(targetJid),
+      senderName: 'ראמי מסארווה',
+      text,
+      role: 'rami',
+      source: String(targetJid).includes('@g.us') ? 'ראמי לקבוצת סידור' : 'ראמי ידני',
+      chatType: String(targetJid).includes('@g.us') ? 'dispatch_group' : 'private',
+      waMessageId,
+      readStatus: 'sent',
+      acked: false
+    });
+    return res.json({ ok: true, waMessageId });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/sync-canvas', async (_req, res) => {
+  for (const m of liveMessagesBuffer.slice(-20)) {
+    await fetch(\`\${CANVAS_SYNC_URL}/api/whatsapp-bridge/sync\`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: m.chatId, text: m.text, role: m.meta?.role || 'customer', senderName: m.meta?.sender, waMessageId: m.meta?.waMessageId })
+    }).catch(() => {});
+  }
+  return res.json({ ok: true, syncedCount: Math.min(20, liveMessagesBuffer.length) });
 });
 
 app.get('/api/catalog', async (req, res) => {
@@ -1298,22 +1410,14 @@ function initWhatsAppClients() {
 
   clientNoa.on('ready', () => {
     isNoaReady = true;
-    console.log('✅ נועה AI מחוברת לוואטסאפ ומוכנה לעבודה!');
+    console.log('✅ נועה AI v2 מחוברת לוואטסאפ ומסונכרנת לקנבס!');
     startNoaTasksEngine();
   });
 
   clientNoa.on('message', async (msg) => {
     try {
-      if (!msg || !msg.body) return;
-      if (recentOutgoingTexts.has(String(msg.body).slice(0, 60))) return;
-
-      if (String(msg.from || '').includes('@g.us')) {
-        return;
-      }
-
-      if (isHarelBlocked(msg.from) || isHarelBlocked(msg.author)) {
-        return;
-      }
+      if (!msg || !msg.body || msg.fromMe) return;
+      if (recentOutgoingTexts.has(String(msg.body).slice(0, 80))) return;
 
       if (isRamiSender(msg) && isRamiCommand(msg.body)) {
         await handleRamiControlCommand(msg);
@@ -1326,7 +1430,39 @@ function initWhatsAppClients() {
     }
   });
 
+  clientNoa.on('message_create', async (msg) => {
+    try {
+      if (!msg || !msg.fromMe || !msg.body) return;
+      if (recentOutgoingTexts.has(String(msg.body).slice(0, 80))) return;
+      const targetChatId = String(msg.to || msg.from || '');
+      if (!targetChatId || targetChatId === 'status@broadcast') return;
+      await syncEventToCanvasAndFirebase({
+        chatId: targetChatId,
+        phone: normPhoneForApi(targetChatId),
+        senderName: 'ראמי מסארווה',
+        text: String(msg.body).trim(),
+        role: 'rami',
+        source: String(targetChatId).includes('@g.us') ? 'ראמי לקבוצת סידור' : 'ראמי ידני (WhatsApp)',
+        chatType: String(targetChatId).includes('@g.us') ? 'dispatch_group' : 'private',
+        waMessageId: msg.id?._serialized || ('fromme_' + Date.now()),
+        readStatus: 'sent',
+        acked: false
+      });
+    } catch (_) {}
+  });
+
+  clientNoa.on('message_ack', async (msg, ack) => {
+    try {
+      const waMessageId = msg?.id?._serialized;
+      const chatId = String(msg?.to || msg?.from || '');
+      if (!waMessageId || !chatId) return;
+      const readStatus = ack >= 3 ? 'read' : ack === 2 ? 'delivered' : ack >= 1 ? 'sent' : null;
+      if (readStatus) await syncAckToCanvasAndFirebase(chatId, waMessageId, readStatus);
+    } catch (_) {}
+  });
+
   clientNoa.initialize().catch((err) => {
+    if (String(err?.message || '').includes('EBUSY') || String(err?.message || '').includes('lockfile')) return;
     console.error('❌ אתחול WhatsApp נכשל:', err.message);
   });
 }
@@ -1347,7 +1483,7 @@ app.post('/api/hot-reload-apply', (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(\`🚀 שרת נועה AI מאוחד פעיל על פורט \${PORT}\`);
+  console.log(\`🚀 שרת נועה AI v2 פעיל על פורט \${PORT}\`);
   startCloudHotReloadPoller();
   if (process.env.DISABLE_WHATSAPP_BOOT !== 'true') {
     initWhatsAppClients();

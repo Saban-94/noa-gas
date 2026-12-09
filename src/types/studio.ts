@@ -111,6 +111,7 @@ export interface FirebaseMessageMeta {
   seenByNoa?: boolean;
   blocked?: boolean;
   blockReason?: string;
+  waMessageId?: string;
 }
 
 export interface FirebaseMessageRecord {

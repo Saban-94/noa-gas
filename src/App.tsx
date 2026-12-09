@@ -514,7 +514,7 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = loadedServerFile?.fileName || 'noa_server_2.mjs';
+    a.download = loadedServerFile?.fileName || 'noa_server_v2.mjs';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
