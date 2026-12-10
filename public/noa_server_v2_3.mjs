@@ -1,5 +1,5 @@
 // ==============================================================================
-// נועה AI — שרת מאוחד (noa_server_2.mjs) | ח. סבן חומרי בניין (1994) בע"מ
+// נועה AI — שרת מאוחד מלא וחסין (noa_server_v2_3.mjs) | ח. סבן חומרי בניין (1994) בע"מ
 // הרצה: node noa_server_v2_3.mjs (Node 18+)
 // ==============================================================================
 import { createRequire as __createRequireEnv } from 'module';
@@ -39,6 +39,14 @@ import {
   fetchLogisticsCatalogRows,
   gasConnectorInfo
 } from './gas_connector.mjs';
+import {
+  STUDIO_MEDIA_DEFAULTS,
+  normalizeMediaRows,
+  pickStudioMedia,
+  buildProMenuMessage,
+  buildSuccessCardMessage,
+  buildStudioCanvasHtml
+} from './media_studio.mjs';
 
 const require = createRequire(import.meta.url);
 const fs = require('fs');
@@ -47,12 +55,13 @@ const express = require('express');
 const cors = require('cors');
 const qrcodeTerminal = require('qrcode-terminal');
 const QRCode = require('qrcode');
-const { Client, LocalAuth } = require('whatsapp-web.js');
+const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const onlyDigits = (v) => String(v || '').replace(/\D/g, '');
+const noaSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const csvEnv = (name, def = '') => String(process.env[name] || def).split(',').map((s) => s.trim()).filter(Boolean);
 
 const HAREL_PHONES = csvEnv('HAREL_PHONES', '972505227724,0505227724');
@@ -108,11 +117,12 @@ function buildDesignedMenuText(profile) {
 }
 
 // ==============================================================================
-// טעינת prompt_v71.md, קונפיגורציה, מצב שיחות ומשימות
+// טעינת prompt_v71.md, קונפיגורציה, מצב שיחות, משימות ומדיה
 // ==============================================================================
 const NOA_PROMPT_FILE = process.env.NOA_PROMPT_FILE || path.join(__dirname, 'data', 'prompt_v71.md');
 const AGENT_DATA_FILE = path.join(__dirname, 'data', 'noa-agent.json');
 const AGENT_HOURS = process.env.AGENT_HOURS || '17:30-07:00';
+const MEDIA_ASSETS_DIR = process.env.MEDIA_ASSETS_DIR || path.join(__dirname, 'data', 'product_images');
 let noaSystemPrompt = '';
 
 function reloadNoaPrompt() {
@@ -257,7 +267,51 @@ function registerNoaOutgoingMessage(text) {
   setTimeout(() => recentOutgoingTexts.delete(sig), 15000);
 }
 
-async function sendAsNoa(jid, text) {
+let clientNoa = null;
+let isNoaReady = false;
+
+async function patchWhatsAppPageCompat(client) {
+  try {
+    if (!client || !client.pupPage) return;
+    await client.pupPage.evaluate(() => {
+      const w = window;
+      if (typeof w.require === 'function') {
+        const mods = ['WAWebStatusRankingGating', 'WAWebStatusRanking', 'WAWebLinkPreview'];
+        for (const modName of mods) {
+          try {
+            const m = w.require(modName);
+            if (m && typeof m.canCheckStatusRankingPosterGating !== 'function') {
+              m.canCheckStatusRankingPosterGating = () => false;
+            }
+          } catch (_) {}
+        }
+      }
+      if (w.WWebJS && typeof w.WWebJS.sendMessage === 'function' && !w.WWebJS.__noaPatched) {
+        const origSendMessage = w.WWebJS.sendMessage.bind(w.WWebJS);
+        w.WWebJS.sendMessage = async (...args) => {
+          try {
+            return await origSendMessage(...args);
+          } catch (err) {
+            if (String(err?.message || '').includes('canCheckStatusRankingPosterGating')) {
+              const mods = ['WAWebStatusRankingGating', 'WAWebStatusRanking'];
+              for (const modName of mods) {
+                try {
+                  const m = w.require?.(modName);
+                  if (m) m.canCheckStatusRankingPosterGating = () => false;
+                } catch (_) {}
+              }
+              return await origSendMessage(...args);
+            }
+            throw err;
+          }
+        };
+        w.WWebJS.__noaPatched = true;
+      }
+    }).catch(() => {});
+  } catch (_) {}
+}
+
+async function sendAsNoa(jid, text, options = {}) {
   if (String(jid || '').includes('@g.us')) {
     console.log('🔇 [חסימת קבוצה הרמטית]: נמנע מענה בקבוצה ' + jid);
     return null;
@@ -266,9 +320,97 @@ async function sendAsNoa(jid, text) {
     console.log('🛑 [חסימת הראל]: נמנע מענה להראל');
     return null;
   }
-  registerNoaOutgoingMessage(text);
+  if (text && typeof text === 'string') registerNoaOutgoingMessage(text);
   if (!clientNoa) throw new Error('אין מופע WhatsApp מחובר');
-  return clientNoa.sendMessage(jid, text, { sendSeen: false });
+
+  const sendOpts = { sendSeen: false, linkPreview: false, ...options };
+  try {
+    return await clientNoa.sendMessage(jid, text || '', sendOpts);
+  } catch (err) {
+    if (String(err?.message || '').includes('canCheckStatusRankingPosterGating')) {
+      await patchWhatsAppPageCompat(clientNoa);
+      return await clientNoa.sendMessage(jid, text || '', sendOpts);
+    }
+    throw err;
+  }
+}
+
+async function resolveProductMessageMedia(prod) {
+  const p = enrichLogisticsProductRow(prod);
+  if (p.localImage) {
+    const candidate = path.isAbsolute(p.localImage)
+      ? p.localImage
+      : path.join(MEDIA_ASSETS_DIR, p.localImage);
+    if (fs.existsSync(candidate)) {
+      return MessageMedia.fromFilePath(candidate);
+    }
+  }
+  if (p.imageUrl && /^https?:\/\//i.test(p.imageUrl)) {
+    try {
+      return await MessageMedia.fromUrl(p.imageUrl, { unsafeMime: true });
+    } catch (err) {
+      console.warn(`⚠️ טעינת תמונה מ-URL נכשלה עבור מק"ט ${p.sku}:`, err.message);
+    }
+  }
+  return null;
+}
+
+async function sendLogisticsProductWithMedia(jid, prod) {
+  const p = enrichLogisticsProductRow(prod);
+  const textCard = formatLogisticsProductRowCanvas(p);
+  const media = await resolveProductMessageMedia(p);
+
+  if (media) {
+    await sendAsNoa(jid, media, { caption: textCard });
+    return { sentMedia: true, sku: p.sku };
+  }
+
+  await sendAsNoa(jid, textCard);
+  return { sentMedia: false, sku: p.sku };
+}
+
+let studioMediaCache = STUDIO_MEDIA_DEFAULTS;
+let studioMediaCacheAt = 0;
+
+async function getStudioMediaList() {
+  if (Date.now() - studioMediaCacheAt < 10 * 60 * 1000 && studioMediaCache.length) {
+    return studioMediaCache;
+  }
+  const res = await callSabanBackend('getMediaAssets', {}, 8000).catch(() => null);
+  if (res && res.success && Array.isArray(res.rows) && res.rows.length) {
+    studioMediaCache = res.rows;
+    studioMediaCacheAt = Date.now();
+  }
+  return studioMediaCache;
+}
+
+async function sendMediaAssetMessage(jid, captionText, mediaFilter = {}) {
+  const rows = await getStudioMediaList();
+  const asset = pickStudioMedia(rows, mediaFilter);
+  if (asset && asset.imageUrl) {
+    try {
+      const media = await MessageMedia.fromUrl(asset.imageUrl, { unsafeMime: true });
+      if (media) {
+        await sendAsNoa(jid, media, { caption: captionText });
+        return { sentMedia: true, code: asset.code, imageUrl: asset.imageUrl };
+      }
+    } catch (err) {
+      console.warn(`⚠️ שליחת מדיה (${asset.code}) נכשלה, שולח טקסט בלבד:`, err.message);
+    }
+  }
+  await sendAsNoa(jid, captionText);
+  return { sentMedia: false, code: asset?.code || '' };
+}
+
+async function sendProMenuWithWelcomeCard(jid, profile, lang = 'he') {
+  const menuText = buildProMenuMessage(profile, lang);
+  return sendMediaAssetMessage(jid, menuText, { code: 'WELCOME_CARD' });
+}
+
+async function sendSuccessWithCard(jid, { type = 'order', title = '', summary = '', refCode = '' }) {
+  const text = buildSuccessCardMessage({ type, title, summary, refCode });
+  const code = type === 'meeting' ? 'SUCCESS_MEETING' : 'SUCCESS_ORDER';
+  return sendMediaAssetMessage(jid, text, { code });
 }
 
 async function notifyRami(text) {
@@ -278,7 +420,7 @@ async function notifyRami(text) {
 
 async function broadcastToDispatchGroup(text) {
   if (!DISPATCH_GROUP_ID || !clientNoa) return null;
-  return clientNoa.sendMessage(DISPATCH_GROUP_ID, text, { sendSeen: false });
+  return clientNoa.sendMessage(DISPATCH_GROUP_ID, text, { sendSeen: false, linkPreview: false });
 }
 
 function formatLogisticsProductRowCanvas(prod) {
@@ -302,7 +444,7 @@ function formatLogisticsProductRowCanvas(prod) {
 }
 
 // ==============================================================================
-// מוח מרכזי: זיקית, כלים ולולאת Gemini / Claude
+// מוח מרכזי: זיקית, כלים ולולאת Gemini / Claude עם גיבוי ו-backoff על 429
 // ==============================================================================
 const CHAMELEON_ROLES = {
   'קבלן': 'VIP_CONTRACTOR',
@@ -380,12 +522,15 @@ function isFriendContact(phone, profile) {
 const RAW_GEMINI_KEYS = Array.from(new Set((process.env.GEMINI_API_KEY || '').split(',').map((k) => k.trim()).filter(Boolean)));
 const GEMINI_API_KEY = RAW_GEMINI_KEYS[0] || '';
 const GEMINI_BACKUP_KEY = RAW_GEMINI_KEYS[1] || '';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.0-flash';
 const BRAIN_PROVIDER = (process.env.BRAIN_PROVIDER || 'gemini').toLowerCase();
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const BRAIN_MAX_HISTORY = 16;
-const BRAIN_MAX_ROUNDS = 6;
+const BRAIN_MAX_ROUNDS = 4;
 const brainHistories = new Map();
 const injectedOrderKeys = new Map();
+const geminiCooldownUntil = new Map();
 
 function brainAvailable() {
   if (BRAIN_PROVIDER === 'claude') return !!process.env.ANTHROPIC_API_KEY;
@@ -489,6 +634,9 @@ async function runBrainTool(name, input, ctx) {
         return await callSabanBackend('get_orders', { phone: ctx.phone });
       case 'lookup_logistics_product': {
         const rows = await fetchLogisticsCatalogRows(input.query || '');
+        if (rows.length && ctx.chatId) {
+          await sendLogisticsProductWithMedia(ctx.chatId, rows[0]).catch(() => {});
+        }
         return {
           ok: true,
           count: rows.length,
@@ -518,6 +666,14 @@ async function runBrainTool(name, input, ctx) {
         broadcastToDispatchGroup(
           `🚨 כרטיס הזמנה חדש לסידור 🚨\n\n• לקוח: ${input.customerName} (📞 ${ctx.phone})\n• יעד: ${input.address}\n• פריטים: ${input.itemsText}\n• פריקה מבוקשת: ${input.unloadingType}\n• מועד מבוקש: ${input.requestedTime}`
         ).catch(() => {});
+        if (ctx.chatId) {
+          await sendSuccessWithCard(ctx.chatId, {
+            type: 'order',
+            title: input.customerName,
+            summary: `${input.itemsText} · ${input.address} (${input.unloadingType})`,
+            refCode: key.slice(0, 8).toUpperCase()
+          }).catch(() => {});
+        }
         return { ok: true };
       }
       case 'handoff_to_human': {
@@ -584,8 +740,30 @@ function toGeminiSchema(s) {
 }
 const toolSchema = (t) => ({ type: 'object', properties: t.props, required: t.required });
 
+async function callGeminiOnce({ key, model, system, contents, decls }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents,
+        ...(decls.length ? { tools: [{ functionDeclarations: decls }] } : {}),
+        generationConfig: { temperature: 0.3 }
+      })
+    });
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function geminiLoop({ system, toolNames, history, userText, ctx }) {
   const keys = RAW_GEMINI_KEYS.length ? RAW_GEMINI_KEYS : [GEMINI_API_KEY, GEMINI_BACKUP_KEY].filter(Boolean);
+  const models = Array.from(new Set([GEMINI_MODEL, GEMINI_FALLBACK_MODEL].filter(Boolean)));
   const decls = toolNames.map((n) => ({
     name: n,
     description: BRAIN_TOOLS[n].description,
@@ -596,23 +774,30 @@ async function geminiLoop({ system, toolNames, history, userText, ctx }) {
 
   for (let round = 0; round < BRAIN_MAX_ROUNDS; round++) {
     let data = null;
-    for (const key of keys) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: system }] },
-          contents,
-          ...(decls.length ? { tools: [{ functionDeclarations: decls }] } : {}),
-          generationConfig: { temperature: 0.3 }
-        })
-      });
-      if (res.ok) {
-        data = await res.json();
-        break;
+    const nowTs = Date.now();
+    const availableKeys = keys.filter((k) => (geminiCooldownUntil.get(k) || 0) <= nowTs);
+    const candidateKeys = availableKeys.length ? availableKeys : keys;
+
+    outer: for (const model of models) {
+      for (let i = 0; i < candidateKeys.length; i++) {
+        const key = candidateKeys[i];
+        try {
+          const res = await callGeminiOnce({ key, model, system, contents, decls });
+          if (res.ok) {
+            data = await res.json();
+            break outer;
+          }
+          console.warn(`Gemini brain HTTP ${res.status} (${model})`);
+          if (res.status === 429) {
+            geminiCooldownUntil.set(key, Date.now() + 25000);
+            await noaSleep(1200 * (i + 1));
+          }
+        } catch (err) {
+          console.warn(`Gemini network error (${model}):`, err.message);
+        }
       }
-      console.warn('Gemini brain HTTP', res.status);
     }
+
     if (!data) return null;
     const parts = data.candidates?.[0]?.content?.parts || [];
     const calls = parts.filter((p) => p.functionCall);
@@ -710,7 +895,7 @@ async function runNoaAutonomousBrain(text, profile, phone, chatId) {
     circle: 'customer',
     historyKey: 'c:' + chatId,
     userText: text,
-    ctx: { phone, contactName: p.customerName || p.firstName || '' }
+    ctx: { phone, chatId, contactName: p.customerName || p.firstName || '' }
   });
 }
 
@@ -756,17 +941,28 @@ async function handleCustomerAgentMessage(msg) {
   const prodCmd = text.match(/^(?:מוצר|מילון\s*לוגסטי|פרטי\s*מוצר)\s+(.+)$/i);
   if (prodCmd && prodCmd[1]) {
     const rows = await fetchLogisticsCatalogRows(prodCmd[1].trim());
-    const reply = rows.length ? formatLogisticsProductRowCanvas(rows[0]) : 'לא נמצא מוצר תואם במילון_לוגסטי.';
-    await sendAsNoa(msg.from, reply);
+    if (rows.length) {
+      await sendLogisticsProductWithMedia(msg.from, rows[0]);
+    } else {
+      await sendAsNoa(msg.from, 'לא נמצא מוצר תואם במילון_לוגסטי.');
+    }
     return;
   }
+const msgLang = /[\u0600-\u06FF]/.test(text) ? 'ar' : 'he';
+const currentStage = getCustomerStage(msg.from);
+const cleanMenuTrigger = text
+  .replace(/[!?.،,؛:״"'()\[\]{}👋🏗️✨🙏]+/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
 
-  const currentStage = getCustomerStage(msg.from);
-  if (/^(0|תפריט|התחל|חזור|שלום|היי|הי|בוקר טוב)$/i.test(text)) {
-    setCustomerStage(msg.from, 'ROOT');
-    await sendAsNoa(msg.from, buildDesignedMenuText(profile));
-    return;
-  }
+const MENU_TRIGGER_REGEX =
+  /^(?:0|תפריט|התחל|חזור|ראשי|עזרה|שלום|היי|הי|אהלן|מה נשמע|מה קורה|בוקר טוב|בוקר אור|צהריים טובים|ערב טוב|סבן|ח\.?\s*סבן|ראמי|مرحبا|أهلا|اهلا|صباح الخير|مساء الخير|السلام عليكم|شو الاخبار|كيفك)$/i;
+
+if (MENU_TRIGGER_REGEX.test(cleanMenuTrigger)) {
+  setCustomerStage(msg.from, 'ROOT');
+  await sendProMenuWithWelcomeCard(msg.from, profile, msgLang);
+  return;
+}
 
   if (!currentStage || currentStage === 'ROOT') {
     if (/^[1１]$/.test(text)) {
@@ -796,7 +992,7 @@ async function handleCustomerAgentMessage(msg) {
   }
 
   setCustomerStage(msg.from, 'ROOT');
-  await sendAsNoa(msg.from, buildDesignedMenuText(profile));
+  await sendProMenuWithWelcomeCard(msg.from, profile, msgLang);
 }
 
 function isRamiSender(msg) {
@@ -839,8 +1035,13 @@ async function handleRamiControlCommand(msg) {
 
   const prodMatch = textTrimmed.match(/^(?:מוצר|מילון\s*לוגסטי|פרטי\s*מוצר)\s+(.+)$/i);
   if (prodMatch && prodMatch[1]) {
+    const targetJid = msg.from || NOA_OWNER_JID;
     const rows = await fetchLogisticsCatalogRows(prodMatch[1].trim());
-    await replyTarget(rows.length ? formatLogisticsProductRowCanvas(rows[0]) : 'לא נמצא מוצר תואם במילון_לוגסטי.');
+    if (rows.length) {
+      await sendLogisticsProductWithMedia(targetJid, rows[0]);
+    } else {
+      await replyTarget('לא נמצא מוצר תואם במילון_לוגסטי.');
+    }
     return true;
   }
 
@@ -878,7 +1079,7 @@ async function handleRamiControlCommand(msg) {
       circle: 'owner',
       historyKey: 'owner',
       userText: textTrimmed,
-      ctx: { phone: NOA_OWNER_PHONE, contactName: 'ראמי' }
+      ctx: { phone: NOA_OWNER_PHONE, chatId: msg.from || NOA_OWNER_JID, contactName: 'ראמי' }
     });
     if (reply) {
       await replyTarget(reply);
@@ -891,7 +1092,7 @@ async function handleRamiControlCommand(msg) {
 }
 
 // ==============================================================================
-// נתיבי Express ואתחול whatsapp-web.js
+// נתיבי Express ואתחול whatsapp-web.js (חייבים לבוא אחרי const app = express())
 // ==============================================================================
 const PORT = Number(process.env.BRIDGE_PORT || process.env.PORT || 3001);
 const app = express();
@@ -900,8 +1101,6 @@ app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
 let latestQrDataUrl = '';
-let isNoaReady = false;
-let clientNoa = null;
 
 app.get('/health', (_req, res) => {
   res.json({
@@ -923,6 +1122,24 @@ app.get('/api/catalog', async (req, res) => {
 app.get('/api/ituran', async (_req, res) => {
   const data = await callSabanBackend('getIturanPto', {});
   res.json({ ok: Boolean(data?.ok), trucks: TRUCK_SPECS, data });
+});
+
+app.get('/studio/canvas', async (_req, res) => {
+  const rows = await getStudioMediaList();
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(buildStudioCanvasHtml({ mediaRows: rows }));
+});
+
+app.get('/api/studio/media', async (req, res) => {
+  const rows = await getStudioMediaList();
+  const normalized = normalizeMediaRows(rows);
+  const picked = pickStudioMedia(normalized, {
+    code: String(req.query.code || ''),
+    sku: String(req.query.sku || ''),
+    eventType: String(req.query.eventType || ''),
+    query: String(req.query.q || '')
+  });
+  res.json({ ok: true, count: normalized.length, media: normalized, picked });
 });
 
 app.post('/api/send', async (req, res) => {
@@ -959,7 +1176,8 @@ function initWhatsAppClients() {
     } catch (_) {}
   });
 
-  clientNoa.on('ready', () => {
+  clientNoa.on('ready', async () => {
+    await patchWhatsAppPageCompat(clientNoa);
     isNoaReady = true;
     console.log('✅ נועה AI מחוברת לוואטסאפ ומוכנה לעבודה!');
     startNoaTasksEngine();
