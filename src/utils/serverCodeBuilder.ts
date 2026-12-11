@@ -23,15 +23,17 @@ function escapeTemplateLiteral(str: string): string {
 }
 
 function renderToolDefinitionCode(tool: ServerToolDef): string {
-  const propsEntries = tool.params.map((p) => {
+  const safeParams = Array.isArray(tool?.params) ? tool.params : [];
+  const propsEntries = safeParams.map((p) => {
+    const safeEnum = Array.isArray(p?.enumValues) ? p.enumValues : [];
     const enumPart =
-      p.enumValues && p.enumValues.length > 0
-        ? `, enum: [${p.enumValues.map((v) => `'${escapeJsSingle(v)}'`).join(', ')}]`
+      safeEnum.length > 0
+        ? `, enum: [${safeEnum.map((v) => `'${escapeJsSingle(v)}'`).join(', ')}]`
         : '';
     return `      ${p.name}: { type: '${p.type}', description: '${escapeJsSingle(p.description)}'${enumPart} }`;
   });
 
-  const requiredArr = tool.params
+  const requiredArr = safeParams
     .filter((p) => p.required)
     .map((p) => `'${escapeJsSingle(p.name)}'`);
 
@@ -50,7 +52,8 @@ function renderCustomToolSwitchCase(tool: ServerToolDef): string {
   }
 
   if (tool.gasMethod === 'GET' || tool.gasMethod === 'POST') {
-    const paramPairs = tool.params.map((p) => `${p.name}: input.${p.name}`).join(', ');
+    const safeParams = Array.isArray(tool?.params) ? tool.params : [];
+    const paramPairs = safeParams.map((p) => `${p.name}: input.${p.name}`).join(', ');
     return `      case '${tool.name}': {\n        return await callSabanBackend('${escapeJsSingle(tool.gasAction)}', { phone: ctx.phone${paramPairs ? `, ${paramPairs}` : ''} });\n      }`;
   }
 
@@ -80,13 +83,20 @@ export function buildServerModules(opts: BuildServerCodeOptions): CodeModuleBloc
     mediaAssets,
   } = opts;
 
+  const safeTools = Array.isArray(tools) ? tools : [];
+  const safeBehaviorRules = Array.isArray(behaviorRules) ? behaviorRules : [];
+  const safeMenuDesign = menuDesign && typeof menuDesign === 'object' ? menuDesign : DEFAULT_MENU_DESIGN;
+  const safeRoutes = Array.isArray(safeMenuDesign.routes) ? safeMenuDesign.routes : DEFAULT_MENU_DESIGN.routes;
+  const safeModuleOverrides = moduleOverrides && typeof moduleOverrides === 'object' ? moduleOverrides : {};
+
   const resolvedMedia = normalizeMediaAssetList(mediaAssets);
-  const activeMenuRoutes = menuDesign.routes.filter((r) => r.enabled);
-  const mediaUrlsLiteral = resolvedMedia
+  const safeMediaList = Array.isArray(resolvedMedia) ? resolvedMedia : [];
+  const activeMenuRoutes = safeRoutes.filter((r) => r && r.enabled);
+  const mediaUrlsLiteral = safeMediaList
     .map((m) => `  ${m.key}: process.env.MEDIA_${m.key} || '${escapeJsSingle(m.imageUrl)}'`)
     .join(',\n');
-  const menuGreetingKnownJs = escapeJsSingle(menuDesign.greetingKnownTemplate);
-  const menuGreetingGuestJs = escapeJsSingle(menuDesign.greetingGuest);
+  const menuGreetingKnownJs = escapeJsSingle(safeMenuDesign.greetingKnownTemplate || DEFAULT_MENU_DESIGN.greetingKnownTemplate);
+  const menuGreetingGuestJs = escapeJsSingle(safeMenuDesign.greetingGuest || DEFAULT_MENU_DESIGN.greetingGuest);
   const menuRouteLinesJs = activeMenuRoutes
     .map(
       (r) =>
@@ -96,7 +106,7 @@ export function buildServerModules(opts: BuildServerCodeOptions): CodeModuleBloc
     )
     .join(',\n');
   const menuTriggerRegexStr =
-    menuDesign.triggerKeywords
+    String(safeMenuDesign.triggerKeywords || '')
       .split('|')
       .map((k) => k.trim())
       .filter(Boolean)
@@ -104,7 +114,7 @@ export function buildServerModules(opts: BuildServerCodeOptions): CodeModuleBloc
       .join('|') || '0|תפריט|התחל|חזור|שלום|היי|הי|בוקר טוב';
   const menuRouteBranchesJs = activeMenuRoutes
     .map((r) => {
-      const escapedDigit = r.digit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedDigit = String(r.digit || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const replyStr = escapeJsSingle(r.followUpReply);
       const sendExpr = r.attachMediaKey
         ? `      await sendMediaAssetByKey(msg.from, '${escapeJsSingle(r.attachMediaKey)}', '${replyStr}');`
@@ -114,7 +124,7 @@ export function buildServerModules(opts: BuildServerCodeOptions): CodeModuleBloc
     .join('\n');
 
   const activeRulesCode = JSON.stringify(
-    behaviorRules.filter((r) => r.enabled).map((r) => ({ id: r.id, title: r.title, instruction: r.instruction, category: r.category })),
+    safeBehaviorRules.filter((r) => r && r.enabled).map((r) => ({ id: r.id, title: r.title, instruction: r.instruction, category: r.category })),
     null,
     2
   );
@@ -122,14 +132,14 @@ export function buildServerModules(opts: BuildServerCodeOptions): CodeModuleBloc
     systemPrompt || 'את נועה, הסדרנית הדיגיטלית של ח. סבן חומרי בניין (1994) בהוד השרון, בניהולו של ראמי מסארווה.'
   );
 
-  const customerTools = tools
-    .filter((t) => t.circle === 'customer' || t.circle === 'both')
+  const customerTools = safeTools
+    .filter((t) => t && (t.circle === 'customer' || t.circle === 'both'))
     .map((t) => `'${t.name}'`);
-  const ownerTools = tools
-    .filter((t) => t.circle === 'owner' || t.circle === 'both')
+  const ownerTools = safeTools
+    .filter((t) => t && (t.circle === 'owner' || t.circle === 'both'))
     .map((t) => `'${t.name}'`);
-  const toolDefsCode = tools.map(renderToolDefinitionCode).join(',\n');
-  const customCases = tools.map(renderCustomToolSwitchCase).filter(Boolean).join('\n');
+  const toolDefsCode = safeTools.map(renderToolDefinitionCode).join(',\n');
+  const customCases = safeTools.map(renderCustomToolSwitchCase).filter(Boolean).join('\n');
 
   const geminiKeyExpr = dedupeGeminiKeys
     ? `const RAW_GEMINI_KEYS = Array.from(new Set((process.env.GEMINI_API_KEY || '').split(',').map((k) => k.trim()).filter(Boolean)));`
@@ -1751,7 +1761,7 @@ app.listen(PORT, '0.0.0.0', () => {
 
   let currentLine = 1;
   return rawModules.map((mod) => {
-    const override = moduleOverrides[mod.id];
+    const override = safeModuleOverrides[mod.id];
     const finalCode = typeof override === 'string' ? override : mod.code;
     const lineCount = finalCode.split('\n').length;
     const startLine = currentLine;
@@ -1887,5 +1897,5 @@ export function assembleFullServerCode(
   modules: CodeModuleBlock[],
   joiner: '\n' | '\n\n' = '\n\n'
 ): string {
-  return modules.map((m) => m.code).join(joiner);
+  return (Array.isArray(modules) ? modules : []).map((m) => m.code).join(joiner);
 }

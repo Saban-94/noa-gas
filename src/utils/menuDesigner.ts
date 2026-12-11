@@ -146,25 +146,27 @@ export function renderMenuPreviewText(
   customerName?: string,
   isKnown = true
 ): string {
+  const safeDesign = design && typeof design === 'object' ? design : DEFAULT_MENU_DESIGN;
+  const safeRoutes = Array.isArray(safeDesign.routes) ? safeDesign.routes : DEFAULT_MENU_DESIGN.routes;
   const cleanName = String(customerName || '').trim() || 'אורח';
   const greeting =
     isKnown && cleanName
-      ? design.greetingKnownTemplate.replace(/\{\{name\}\}/g, cleanName)
-      : design.greetingGuest;
+      ? String(safeDesign.greetingKnownTemplate || DEFAULT_MENU_DESIGN.greetingKnownTemplate).replace(/\{\{name\}\}/g, cleanName)
+      : String(safeDesign.greetingGuest || DEFAULT_MENU_DESIGN.greetingGuest);
 
-  const activeRoutes = design.routes.filter((r) => r.enabled);
+  const activeRoutes = safeRoutes.filter((r) => r && r.enabled);
   const routeLines = activeRoutes.map(
     (r) => `${r.emoji} *${r.title}*${r.description ? ` (${r.description})` : ''}`
   );
 
   return [
-    design.headerTitle,
+    safeDesign.headerTitle,
     greeting,
-    design.introSubtitle,
-    design.dividerLine,
+    safeDesign.introSubtitle,
+    safeDesign.dividerLine,
     ...routeLines,
-    design.dividerLine,
-    design.footerPrompt,
+    safeDesign.dividerLine,
+    safeDesign.footerPrompt,
   ]
     .filter(Boolean)
     .join('\n');
@@ -181,15 +183,17 @@ export function generateNoaServerMenuSnippet(
   design: MenuDesignConfig,
   mediaAssets: StudioMediaAsset[]
 ): string {
+  const safeDesign = design && typeof design === 'object' ? design : DEFAULT_MENU_DESIGN;
+  const safeRoutes = Array.isArray(safeDesign.routes) ? safeDesign.routes : DEFAULT_MENU_DESIGN.routes;
   const normalizedMedia = normalizeMediaAssetList(mediaAssets);
-  const activeRoutes = design.routes.filter((r) => r.enabled);
-  const mediaMapLines = normalizedMedia
+  const activeRoutes = safeRoutes.filter((r) => r && r.enabled);
+  const mediaMapLines = (Array.isArray(normalizedMedia) ? normalizedMedia : [])
     .map((m, i) => `  ${m.key}: '${escapeJsStr(m.imageUrl)}'${i < normalizedMedia.length - 1 ? ',' : ''} // ${escapeJsStr(m.label)}`)
     .join('\n');
 
   const routeCases = activeRoutes
     .map((r) => {
-      const escapedDigit = r.digit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedDigit = String(r.digit || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const mediaCall = r.attachMediaKey
         ? `\n      await sendMediaAssetMessage(msg.from, '${escapeJsStr(r.attachMediaKey)}', '${escapeJsStr(r.followUpReply)}').catch(() => sendAsNoa(msg.from, '${escapeJsStr(r.followUpReply)}'));`
         : `\n      await sendAsNoa(msg.from, '${escapeJsStr(r.followUpReply)}');`;
@@ -197,7 +201,7 @@ export function generateNoaServerMenuSnippet(
     })
     .join('\n');
 
-  const triggerPattern = design.triggerKeywords
+  const triggerPattern = String(safeDesign.triggerKeywords || '')
     .split('|')
     .map((k) => k.trim())
     .filter(Boolean)
@@ -282,9 +286,11 @@ export function generateUpdatedMediaStudioMjs(
   design: MenuDesignConfig,
   mediaAssets: StudioMediaAsset[]
 ): string {
+  const safeDesign = design && typeof design === 'object' ? design : DEFAULT_MENU_DESIGN;
+  const safeRoutes = Array.isArray(safeDesign.routes) ? safeDesign.routes : DEFAULT_MENU_DESIGN.routes;
   const normalized = normalizeMediaAssetList(mediaAssets);
   const defaultsJson = JSON.stringify(
-    normalized.map((item) => ({
+    (Array.isArray(normalized) ? normalized : []).map((item) => ({
       key: item.key,
       category: item.category,
       sku: item.sku,
@@ -299,7 +305,7 @@ export function generateUpdatedMediaStudioMjs(
     2
   );
 
-  const activeRoutes = design.routes.filter((r) => r.enabled);
+  const activeRoutes = safeRoutes.filter((r) => r && r.enabled);
   const routeLinesCode = activeRoutes
     .map(
       (r) =>

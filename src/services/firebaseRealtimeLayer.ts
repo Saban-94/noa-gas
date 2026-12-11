@@ -38,7 +38,7 @@ import {
   setAllowLocalBridge,
   subscribeTransport,
 } from './clientTransport';
-import { asArray, normalizeMessagesByChat } from '../utils/safeArrays';
+import { asArray, normalizeMessagesByChat, normalizeServerTools } from '../utils/safeArrays';
 
 const LOCAL_REALTIME_CACHE_KEY = 'noa_gas_canvas_v2_realtime_cache';
 const LOCAL_BRIDGE_URL_KEY = 'noa_gas_local_bridge_url';
@@ -326,15 +326,21 @@ export function useFirebaseRealtimeLayer(
       hydratedAny = true;
       const cfg = cfgRes.data;
       setCloudConfig((prev) => ({
-        tools: Array.isArray(cfg.tools) && cfg.tools.length > 0 ? cfg.tools : prev.tools,
+        tools:
+          Array.isArray(cfg.tools) && cfg.tools.length > 0
+            ? normalizeServerTools(cfg.tools, prev.tools)
+            : prev.tools,
         behaviorRules:
-          Array.isArray(cfg.behaviorRules) && cfg.behaviorRules.length > 0 ? cfg.behaviorRules : prev.behaviorRules,
+          Array.isArray(cfg.behaviorRules) && cfg.behaviorRules.length > 0
+            ? cfg.behaviorRules
+            : prev.behaviorRules,
         systemPrompt: cfg.systemPrompt || prev.systemPrompt,
         hotReloadEnabled:
           typeof cfg.hotReloadEnabled === 'boolean' ? cfg.hotReloadEnabled : prev.hotReloadEnabled,
         noaAutoReplyEnabled:
           typeof cfg.noaAutoReplyEnabled === 'boolean' ? cfg.noaAutoReplyEnabled : prev.noaAutoReplyEnabled,
         defaultParallelRule: cfg.defaultParallelRule || prev.defaultParallelRule,
+        ...(cfg.menuDesign ? { menuDesign: cfg.menuDesign } : {}),
       }));
       if (typeof cfg.hotReloadRevision === 'number') {
         setSyncStatus((prev) => ({ ...prev, hotReloadRevision: cfg.hotReloadRevision || prev.hotReloadRevision }));
@@ -370,8 +376,12 @@ export function useFirebaseRealtimeLayer(
         setCloudConfig((prev) => ({
           ...prev,
           ...rawCfg,
-          tools: Array.isArray(rawCfg.tools) ? rawCfg.tools : prev.tools,
-          behaviorRules: Array.isArray(rawCfg.behaviorRules) ? rawCfg.behaviorRules : prev.behaviorRules,
+          tools: Array.isArray(rawCfg.tools)
+            ? normalizeServerTools(rawCfg.tools, prev.tools)
+            : prev.tools,
+          behaviorRules: Array.isArray(rawCfg.behaviorRules)
+            ? rawCfg.behaviorRules
+            : prev.behaviorRules,
         }));
       }
       if (Array.isArray(data.versions)) setVersions(data.versions as CloudConfigVersion[]);
@@ -455,7 +465,19 @@ export function useFirebaseRealtimeLayer(
     }
 
     if (event === 'cloud_config_updated') {
-      if (data.cloudConfig) setCloudConfig(data.cloudConfig as CloudConfigPayload);
+      if (data.cloudConfig && typeof data.cloudConfig === 'object') {
+        const rawCfg = data.cloudConfig as Partial<CloudConfigPayload>;
+        setCloudConfig((prev) => ({
+          ...prev,
+          ...rawCfg,
+          tools: Array.isArray(rawCfg.tools)
+            ? normalizeServerTools(rawCfg.tools, prev.tools)
+            : prev.tools,
+          behaviorRules: Array.isArray(rawCfg.behaviorRules)
+            ? rawCfg.behaviorRules
+            : prev.behaviorRules,
+        }));
+      }
       if (Array.isArray(data.versions)) setVersions(data.versions as CloudConfigVersion[]);
       if (data.syncStatus) {
         setSyncStatus((prev) => ({
@@ -1151,8 +1173,8 @@ export function useFirebaseRealtimeLayer(
       const target = versions.find((v) => v.versionId === versionId);
       if (!target) return { ok: false, error: 'VERSION_NOT_FOUND' };
       const restoredCfg: CloudConfigPayload = {
-        tools: target.tools,
-        behaviorRules: target.behaviorRules,
+        tools: normalizeServerTools(target.tools, INITIAL_TOOLS),
+        behaviorRules: asArray(target.behaviorRules, INITIAL_BEHAVIOR_RULES),
         systemPrompt: target.systemPrompt,
         hotReloadEnabled: target.hotReloadEnabled,
         noaAutoReplyEnabled: target.noaAutoReplyEnabled ?? true,

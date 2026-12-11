@@ -82,6 +82,7 @@ import {
   extractToolsFromServerCode,
   patchToolsIntoServerCode,
 } from './utils/serverToolPatcher';
+import { normalizeMenuDesign, normalizeServerTools } from './utils/safeArrays';
 
 const STORAGE_KEY = 'noa_studio_architect_state_v2';
 const MENU_DESIGN_STORAGE_KEY = 'noa_studio_menu_design_v1';
@@ -188,7 +189,7 @@ export function App() {
       const saved = localStorage.getItem(MENU_DESIGN_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (parsed.menuDesign) return { ...DEFAULT_MENU_DESIGN, ...parsed.menuDesign };
+        if (parsed.menuDesign) return normalizeMenuDesign(parsed.menuDesign, DEFAULT_MENU_DESIGN);
       }
     } catch {}
     return DEFAULT_MENU_DESIGN;
@@ -217,7 +218,7 @@ export function App() {
   useEffect(() => {
     if (realtime.cloudConfig) {
       if (Array.isArray(realtime.cloudConfig.tools) && realtime.cloudConfig.tools.length > 0) {
-        setTools(realtime.cloudConfig.tools);
+        setTools(normalizeServerTools(realtime.cloudConfig.tools, INITIAL_TOOLS));
       }
       if (
         Array.isArray(realtime.cloudConfig.behaviorRules) &&
@@ -236,7 +237,7 @@ export function App() {
         setDefaultParallelRule(realtime.cloudConfig.defaultParallelRule);
       }
       if (realtime.cloudConfig.menuDesign) {
-        setMenuDesign((prev) => ({ ...prev, ...realtime.cloudConfig!.menuDesign }));
+        setMenuDesign((prev) => normalizeMenuDesign(realtime.cloudConfig!.menuDesign, prev));
       }
     }
   }, [realtime.cloudConfig]);
@@ -518,19 +519,28 @@ export function App() {
   const autoRepair: AutoRepairResult = useMemo(() => {
     if (!loadedServerFile) return liveRepairPass;
 
-    const combinedRepairs = [...loadedServerFile.initialRepair.repairs, ...liveRepairPass.repairs];
+    const initialRepairs = Array.isArray(loadedServerFile.initialRepair?.repairs)
+      ? loadedServerFile.initialRepair.repairs
+      : [];
+    const liveRepairs = Array.isArray(liveRepairPass?.repairs) ? liveRepairPass.repairs : [];
+    const combinedRepairs = [...initialRepairs, ...liveRepairs];
+    const rawErrorsBeforeRepair = Array.isArray(
+      loadedServerFile.initialRepair?.rawErrorsBeforeRepair
+    )
+      ? loadedServerFile.initialRepair.rawErrorsBeforeRepair
+      : [];
     return {
-      originalCode: loadedServerFile.initialRepair.originalCode,
+      originalCode: loadedServerFile.initialRepair?.originalCode || '',
       repairedCode: liveRepairPass.repairedCode,
       wasRepaired: combinedRepairs.length > 0,
       repairs: combinedRepairs,
-      rawErrorsBeforeRepair: loadedServerFile.initialRepair.rawErrorsBeforeRepair,
+      rawErrorsBeforeRepair,
       appendedBootBlocks: {
         addedExpressListen:
-          loadedServerFile.initialRepair.appendedBootBlocks.addedExpressListen ||
+          Boolean(loadedServerFile.initialRepair?.appendedBootBlocks?.addedExpressListen) ||
           liveRepairPass.appendedBootBlocks.addedExpressListen,
         addedWhatsAppBoot:
-          loadedServerFile.initialRepair.appendedBootBlocks.addedWhatsAppBoot ||
+          Boolean(loadedServerFile.initialRepair?.appendedBootBlocks?.addedWhatsAppBoot) ||
           liveRepairPass.appendedBootBlocks.addedWhatsAppBoot,
       },
     };

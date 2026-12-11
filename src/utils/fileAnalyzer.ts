@@ -188,14 +188,16 @@ export function analyzeUploadedFile(
 
     // Extract full BRAIN_TOOLS + BRAIN_TOOLSETS definitions including params, enums, and circles
     if (content.includes('BRAIN_TOOLS')) {
-      const parsedTools = extractToolsFromServerCode(content, currentTools);
-      const existingNames = new Set(currentTools.map((t) => t.name));
-      const newOnes = parsedTools.filter((t) => !existingNames.has(t.name));
+      const safeCurrentTools = Array.isArray(currentTools) ? currentTools : [];
+      const parsedTools = extractToolsFromServerCode(content, safeCurrentTools);
+      const safeParsedTools = Array.isArray(parsedTools) ? parsedTools : [];
+      const existingNames = new Set(safeCurrentTools.map((t) => t.name));
+      const newOnes = safeParsedTools.filter((t) => !existingNames.has(t.name));
       extractedTools.push(...newOnes);
       if (newOnes.length > 0) {
         appliedFixes.push(`יובאו ${newOnes.length} כלים עם פרמטרים והרשאות מתוך BRAIN_TOOLS`);
       } else {
-        appliedFixes.push(`סונכרנו ${parsedTools.length} כלים פעילים מתוך BRAIN_TOOLS בקובץ`);
+        appliedFixes.push(`סונכרנו ${safeParsedTools.length} כלים פעילים מתוך BRAIN_TOOLS בקובץ`);
       }
     }
   }

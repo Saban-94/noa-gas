@@ -135,9 +135,10 @@ export function extractToolsFromServerCode(
   code: string,
   existingTools: ServerToolDef[] = []
 ): ServerToolDef[] {
-  const existingMap = new Map(existingTools.map((t) => [t.name, t]));
+  const safeExistingTools = Array.isArray(existingTools) ? existingTools : [];
+  const existingMap = new Map(safeExistingTools.map((t) => [t.name, t]));
   const toolsBlock = findObjectBlockByConst(code, 'BRAIN_TOOLS');
-  if (!toolsBlock) return existingTools;
+  if (!toolsBlock) return safeExistingTools;
 
   const rawToolsObj = evaluateObjectLiteralSafe<
     Record<
@@ -223,15 +224,17 @@ export function extractToolsFromServerCode(
 }
 
 export function renderToolDefinitionCode(tool: ServerToolDef): string {
-  const propsEntries = tool.params.map((p) => {
+  const safeParams = Array.isArray(tool?.params) ? tool.params : [];
+  const propsEntries = safeParams.map((p) => {
+    const safeEnum = Array.isArray(p?.enumValues) ? p.enumValues : [];
     const enumPart =
-      p.enumValues && p.enumValues.length > 0
-        ? `, enum: [${p.enumValues.map((v) => `'${escapeJsSingle(v)}'`).join(', ')}]`
+      safeEnum.length > 0
+        ? `, enum: [${safeEnum.map((v) => `'${escapeJsSingle(v)}'`).join(', ')}]`
         : '';
     return `      ${p.name}: { type: '${p.type}', description: '${escapeJsSingle(p.description)}'${enumPart} }`;
   });
 
-  const requiredArr = tool.params
+  const requiredArr = safeParams
     .filter((p) => p.required)
     .map((p) => `'${escapeJsSingle(p.name)}'`);
 
@@ -251,7 +254,8 @@ export function renderCustomToolSwitchCase(tool: ServerToolDef): string {
   if (tool.isCore) return '';
 
   if (tool.gasMethod === 'GET' || tool.gasMethod === 'POST') {
-    const paramPairs = tool.params.map((p) => `${p.name}: input.${p.name}`).join(', ');
+    const safeParams = Array.isArray(tool?.params) ? tool.params : [];
+    const paramPairs = safeParams.map((p) => `${p.name}: input.${p.name}`).join(', ');
     return `      case '${tool.name}': {\n        return await callSabanBackend('${escapeJsSingle(tool.gasAction)}', { phone: ctx.phone${paramPairs ? `, ${paramPairs}` : ''} });\n      }`;
   }
 
@@ -259,19 +263,20 @@ export function renderCustomToolSwitchCase(tool: ServerToolDef): string {
 }
 
 export function generateGeminiFunctionDeclaration(tool: ServerToolDef) {
+  const safeParams = Array.isArray(tool?.params) ? tool.params : [];
   const properties: Record<string, unknown> = {};
-  for (const p of tool.params) {
+  for (const p of safeParams) {
     properties[p.name] = {
       type: p.type === 'integer' ? 'INTEGER' : p.type === 'boolean' ? 'BOOLEAN' : 'STRING',
       description: p.description,
-      ...(p.enumValues && p.enumValues.length > 0 ? { enum: p.enumValues } : {}),
+      ...(Array.isArray(p.enumValues) && p.enumValues.length > 0 ? { enum: p.enumValues } : {}),
     };
   }
-  const required = tool.params.filter((p) => p.required).map((p) => p.name);
+  const required = safeParams.filter((p) => p.required).map((p) => p.name);
   return {
     name: tool.name,
     description: tool.description,
-    ...(tool.params.length > 0
+    ...(safeParams.length > 0
       ? {
           parameters: {
             type: 'OBJECT',
@@ -296,12 +301,13 @@ export function generateToolServerSnippet(tool: ServerToolDef): string {
  * inside any loaded noa_server_*.mjs file while preserving all surrounding code.
  */
 export function patchToolsIntoServerCode(code: string, tools: ServerToolDef[]): string {
+  const safeTools = Array.isArray(tools) ? tools : [];
   let next = code;
 
   // 1. Rewrite BRAIN_TOOLS block
   const toolsBlock = findObjectBlockByConst(next, 'BRAIN_TOOLS');
   if (toolsBlock) {
-    const toolDefsCode = tools.map(renderToolDefinitionCode).join(',\n');
+    const toolDefsCode = safeTools.map(renderToolDefinitionCode).join(',\n');
     const replacement = `const BRAIN_TOOLS = {\n${toolDefsCode}\n};`;
     next = next.slice(0, toolsBlock.start) + replacement + next.slice(toolsBlock.endWithSemi);
   }
@@ -309,10 +315,10 @@ export function patchToolsIntoServerCode(code: string, tools: ServerToolDef[]): 
   // 2. Rewrite BRAIN_TOOLSETS block
   const toolsetsBlock = findObjectBlockByConst(next, 'BRAIN_TOOLSETS');
   if (toolsetsBlock) {
-    const customerTools = tools
+    const customerTools = safeTools
       .filter((t) => t.circle === 'customer' || t.circle === 'both')
       .map((t) => `'${t.name}'`);
-    const ownerTools = tools
+    const ownerTools = safeTools
       .filter((t) => t.circle === 'owner' || t.circle === 'both')
       .map((t) => `'${t.name}'`);
     const replacement = `const BRAIN_TOOLSETS = {\n  customer: [${customerTools.join(', ')}],\n  owner: [${ownerTools.join(', ')}]\n};`;
@@ -323,7 +329,7 @@ export function patchToolsIntoServerCode(code: string, tools: ServerToolDef[]): 
   }
 
   // 3. Ensure custom (non-core or custom handler) tool cases exist in runBrainTool
-  const customTools = tools.filter((t) => !t.isCore || (t.handlerCode && t.handlerCode.trim()));
+  const customTools = safeTools.filter((t) => !t.isCore || (t.handlerCode && t.handlerCode.trim()));
   const runBrainIdx = next.indexOf('async function runBrainTool');
   if (runBrainIdx >= 0 && customTools.length > 0) {
     const switchIdx = next.indexOf('switch (name)', runBrainIdx);

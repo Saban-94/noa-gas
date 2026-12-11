@@ -1,10 +1,51 @@
 import { DEFAULT_NOA_LIVE_CONFIG } from '../data/noaServer2Defaults';
-import type { FirebaseMessageRecord, NoaLiveConfig } from '../types/studio';
+import type {
+  FirebaseMessageRecord,
+  MenuDesignConfig,
+  NoaLiveConfig,
+  ServerToolDef,
+} from '../types/studio';
 
 export function asArray<T>(value: readonly T[] | null | undefined, fallback?: T[]): T[];
 export function asArray<T = unknown>(value: unknown, fallback?: T[]): T[];
 export function asArray<T>(value: unknown, fallback: T[] = []): T[] {
   return Array.isArray(value) ? (value as T[]) : fallback;
+}
+
+export function normalizeServerTools(
+  raw: unknown,
+  fallback: ServerToolDef[] = []
+): ServerToolDef[] {
+  if (!Array.isArray(raw)) return fallback;
+  return raw
+    .filter((t): t is ServerToolDef => Boolean(t && typeof t === 'object'))
+    .map((t) => ({
+      ...t,
+      params: Array.isArray(t.params)
+        ? t.params.map((p) => ({
+            ...p,
+            ...(Array.isArray(p?.enumValues) ? { enumValues: p.enumValues } : {}),
+          }))
+        : [],
+    }));
+}
+
+export function normalizeMenuDesign(
+  raw: unknown,
+  base: MenuDesignConfig
+): MenuDesignConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...base,
+      routes: asArray(base.routes),
+    };
+  }
+  const src = raw as Partial<MenuDesignConfig>;
+  return {
+    ...base,
+    ...src,
+    routes: Array.isArray(src.routes) ? src.routes : asArray(base.routes),
+  };
 }
 
 export function normalizeMessagesByChat(
