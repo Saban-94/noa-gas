@@ -171,13 +171,14 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
   onSaveToCloud,
   onTestTool,
 }) => {
+  const safeTools = useMemo(() => (Array.isArray(tools) ? tools : []), [tools]);
   const canEdit = operator.canEditCloud;
   const [searchQuery, setSearchQuery] = useState('');
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>('all');
-  const [selectedId, setSelectedId] = useState<string>(tools[0]?.id || '');
+  const [selectedId, setSelectedId] = useState<string>(safeTools[0]?.id || '');
   const [editorTab, setEditorTab] = useState<EditorSubTab>('schema');
 
-  const [draft, setDraft] = useState<ServerToolDef | null>(tools[0] || null);
+  const [draft, setDraft] = useState<ServerToolDef | null>(safeTools[0] || null);
   const [isLoadingServer, setIsLoadingServer] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -189,22 +190,25 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
   const [testResult, setTestResult] = useState<LiveToolTestResult | null>(null);
 
   const selectedSourceTool = useMemo(
-    () => tools.find((t) => t.id === selectedId) || tools[0] || null,
-    [tools, selectedId]
+    () => safeTools.find((t) => t.id === selectedId) || safeTools[0] || null,
+    [safeTools, selectedId]
   );
 
   useEffect(() => {
     if (selectedSourceTool) {
+      const sourceParams = Array.isArray(selectedSourceTool.params)
+        ? selectedSourceTool.params
+        : [];
       setDraft({
         ...selectedSourceTool,
-        params: selectedSourceTool.params.map((p) => ({
+        params: sourceParams.map((p) => ({
           ...p,
-          enumValues: p.enumValues ? [...p.enumValues] : undefined,
+          enumValues: Array.isArray(p.enumValues) ? [...p.enumValues] : undefined,
         })),
       });
       const initialArgs: Record<string, string> = {};
-      for (const p of selectedSourceTool.params) {
-        if (p.enumValues && p.enumValues.length > 0) {
+      for (const p of sourceParams) {
+        if (Array.isArray(p.enumValues) && p.enumValues.length > 0) {
           initialArgs[p.name] = p.enumValues[0];
         } else if (p.name === 'phone') {
           initialArgs[p.name] = '972508860896';
@@ -228,7 +232,7 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
 
   const filteredTools = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return tools.filter((t) => {
+    return safeTools.filter((t) => {
       if (catalogFilter === 'customer' && t.circle !== 'customer' && t.circle !== 'both') {
         return false;
       }
@@ -245,16 +249,16 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
         t.gasAction.toLowerCase().includes(q)
       );
     });
-  }, [tools, searchQuery, catalogFilter]);
+  }, [safeTools, searchQuery, catalogFilter]);
 
   const counts = useMemo(() => {
     return {
-      total: tools.length,
-      customer: tools.filter((t) => t.circle === 'customer' || t.circle === 'both').length,
-      owner: tools.filter((t) => t.circle === 'owner' || t.circle === 'both').length,
-      custom: tools.filter((t) => !t.isCore).length,
+      total: safeTools.length,
+      customer: safeTools.filter((t) => t.circle === 'customer' || t.circle === 'both').length,
+      owner: safeTools.filter((t) => t.circle === 'owner' || t.circle === 'both').length,
+      custom: safeTools.filter((t) => !t.isCore).length,
     };
-  }, [tools]);
+  }, [safeTools]);
 
   const geminiDecl = useMemo(
     () => (draft ? generateGeminiFunctionDeclaration(draft) : null),
@@ -270,7 +274,7 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
     if (!canEdit) return;
     const newTool: ServerToolDef = {
       id: `custom-${Date.now()}`,
-      name: `custom_tool_${tools.length + 1}`,
+      name: `custom_tool_${safeTools.length + 1}`,
       description: 'כלי דינמי חדש בשרת נועה AI — ערוך תיאור ופרמטרים.',
       circle: 'customer',
       gasAction: 'getCatalog',
@@ -296,8 +300,8 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
     const idx = Number(presetIndexStr);
     const preset = TOOL_PRESETS[idx];
     if (!preset) return;
-    const uniqueName = tools.some((t) => t.name === preset.tool.name)
-      ? `${preset.tool.name}_${tools.length + 1}`
+    const uniqueName = safeTools.some((t) => t.name === preset.tool.name)
+      ? `${preset.tool.name}_${safeTools.length + 1}`
       : preset.tool.name;
     const newTool: ServerToolDef = {
       ...preset.tool,
@@ -306,7 +310,7 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
       isCore: false,
       params: preset.tool.params.map((p) => ({
         ...p,
-        enumValues: p.enumValues ? [...p.enumValues] : undefined,
+        enumValues: Array.isArray(p.enumValues) ? [...p.enumValues] : undefined,
       })),
     };
     onSaveTool(newTool);
@@ -317,14 +321,15 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
 
   const handleDuplicateTool = (tool: ServerToolDef) => {
     if (!canEdit) return;
+    const sourceParams = Array.isArray(tool.params) ? tool.params : [];
     const copyTool: ServerToolDef = {
       ...tool,
       id: `custom-${Date.now()}`,
       name: `${tool.name}_copy`,
       isCore: false,
-      params: tool.params.map((p) => ({
+      params: sourceParams.map((p) => ({
         ...p,
-        enumValues: p.enumValues ? [...p.enumValues] : undefined,
+        enumValues: Array.isArray(p.enumValues) ? [...p.enumValues] : undefined,
       })),
     };
     onSaveTool(copyTool);
@@ -343,10 +348,11 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
 
   const handleCommitDraft = async (alsoSaveCloud = false) => {
     if (!canEdit || !draft) return;
+    const draftParams = Array.isArray(draft.params) ? draft.params : [];
     const cleaned: ServerToolDef = {
       ...draft,
       name: sanitizeSnakeCase(draft.name) || 'custom_tool',
-      params: draft.params
+      params: draftParams
         .filter((p) => p.name.trim())
         .map((p) => ({
           ...p,
@@ -373,12 +379,13 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
 
   const handleAddParam = () => {
     if (!canEdit || !draft) return;
+    const draftParams = Array.isArray(draft.params) ? draft.params : [];
     setDraft({
       ...draft,
       params: [
-        ...draft.params,
+        ...draftParams,
         {
-          name: `param_${draft.params.length + 1}`,
+          name: `param_${draftParams.length + 1}`,
           type: 'string',
           description: '',
           required: false,
@@ -389,17 +396,19 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
 
   const handleUpdateParam = (idx: number, patch: Partial<ToolParamDef>) => {
     if (!canEdit || !draft) return;
+    const draftParams = Array.isArray(draft.params) ? draft.params : [];
     setDraft({
       ...draft,
-      params: draft.params.map((p, i) => (i === idx ? { ...p, ...patch } : p)),
+      params: draftParams.map((p, i) => (i === idx ? { ...p, ...patch } : p)),
     });
   };
 
   const handleRemoveParam = (idx: number) => {
     if (!canEdit || !draft) return;
+    const draftParams = Array.isArray(draft.params) ? draft.params : [];
     setDraft({
       ...draft,
-      params: draft.params.filter((_, i) => i !== idx),
+      params: draftParams.filter((_, i) => i !== idx),
     });
   };
 
@@ -414,7 +423,8 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
     setIsRunningTest(true);
     try {
       const coercedArgs: Record<string, unknown> = {};
-      for (const p of draft.params) {
+      const draftParams = Array.isArray(draft.params) ? draft.params : [];
+      for (const p of draftParams) {
         const raw = testArgs[p.name] ?? '';
         if (p.type === 'integer') {
           coercedArgs[p.name] = raw === '' ? 0 : Number(raw);
@@ -603,7 +613,7 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
           <div className="space-y-2 max-h-[640px] overflow-y-auto studio-scroll pl-0.5">
             {filteredTools.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-lg">
-                לא נמצאו כלים התואמים לחיפוש הנוכחי.
+                אין נתונים להצגה כרגע
               </div>
             ) : (
               filteredTools.map((tool) => {
@@ -709,7 +719,7 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
                         <span>·</span>
                         <span>{tool.gasAction}</span>
                         <span>·</span>
-                        <span>{tool.params.length}p</span>
+                        <span>{(Array.isArray(tool.params) ? tool.params : []).length}p</span>
                       </div>
                     </div>
                   </div>
@@ -901,13 +911,13 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
                       </button>
                     </div>
 
-                    {draft.params.length === 0 ? (
+                    {!Array.isArray(draft.params) || draft.params.length === 0 ? (
                       <div className="p-4 text-center text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg">
                         לכלי זה אין פרמטרים נדרשים (אופציונלי לגמרי).
                       </div>
                     ) : (
                       <div className="space-y-2.5">
-                        {draft.params.map((p, idx) => (
+                        {(Array.isArray(draft.params) ? draft.params : []).map((p, idx) => (
                           <div
                             key={`${idx}-${p.name}`}
                             className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5"
@@ -1085,14 +1095,14 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
                       </button>
                     </div>
 
-                    {draft.params.length > 0 && (
+                    {Array.isArray(draft.params) && draft.params.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                        {draft.params.map((p) => (
+                        {(Array.isArray(draft.params) ? draft.params : []).map((p) => (
                           <label key={p.name} className="block space-y-1">
                             <span className="text-[11px] font-mono font-semibold text-slate-700" dir="ltr">
                               {p.name} ({p.type}){p.required ? ' *' : ''}
                             </span>
-                            {p.enumValues && p.enumValues.length > 0 ? (
+                            {Array.isArray(p.enumValues) && p.enumValues.length > 0 ? (
                               <select
                                 value={testArgs[p.name] ?? ''}
                                 onChange={(e) =>
@@ -1100,7 +1110,7 @@ export const DynamicToolsStudio: React.FC<DynamicToolsStudioProps> = ({
                                 }
                                 className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
                               >
-                                {p.enumValues.map((val) => (
+                                {(Array.isArray(p.enumValues) ? p.enumValues : []).map((val) => (
                                   <option key={val} value={val}>
                                     {val}
                                   </option>

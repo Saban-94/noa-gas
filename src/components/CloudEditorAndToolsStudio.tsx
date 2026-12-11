@@ -120,15 +120,19 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
   const [newRuleInstruction, setNewRuleInstruction] = useState('');
   const [newRuleCategory, setNewRuleCategory] = useState<BehaviorRuleDef['category']>('logistics');
 
+  const safeTools = Array.isArray(tools) ? tools : [];
+  const safeBehaviorRules = Array.isArray(behaviorRules) ? behaviorRules : [];
+  const safeVersions = Array.isArray(versions) ? versions : [];
+
   const lastAutoSyncSignatureRef = useRef<string>('');
   const onSaveRef = useRef(onSaveToCloud);
   onSaveRef.current = onSaveToCloud;
 
   useEffect(() => {
     const signature = JSON.stringify({
-      toolsCount: tools.length,
-      toolsNames: tools.map((t) => t.name),
-      behaviorRules,
+      toolsCount: safeTools.length,
+      toolsNames: safeTools.map((t) => t.name),
+      behaviorRules: safeBehaviorRules,
       systemPrompt,
       hotReloadEnabled,
       noaAutoReplyEnabled,
@@ -168,7 +172,7 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
     setCloudBanner(null);
     const summary =
       diffSummary.trim() ||
-      `עדכון כללים (${behaviorRules.filter((r) => r.enabled).length}) ופרומפט v7.1 (${tools.length} כלים)`;
+      `עדכון כללים (${safeBehaviorRules.filter((r) => r.enabled).length}) ופרומפט v7.1 (${safeTools.length} כלים)`;
     const res = await onSaveToCloud(summary);
     if (res.ok) {
       setDiffSummary('');
@@ -195,7 +199,7 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
       category: newRuleCategory,
       enabled: true,
     };
-    onChangeBehaviorRules([...behaviorRules, created]);
+    onChangeBehaviorRules([...safeBehaviorRules, created]);
     setNewRuleTitle('');
     setNewRuleInstruction('');
   };
@@ -213,7 +217,7 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
               </h2>
             </div>
             <p className="text-xs text-slate-500 tabular-nums">
-              גרסה פעילה: Hot Reload #{syncStatus.hotReloadRevision} · כלים פעילים: {tools.length} · כללי התנהגות: {behaviorRules.filter((r) => r.enabled).length}/{behaviorRules.length}
+              גרסה פעילה: Hot Reload #{syncStatus.hotReloadRevision} · כלים פעילים: {safeTools.length} · כללי התנהגות: {safeBehaviorRules.filter((r) => r.enabled).length}/{safeBehaviorRules.length}
             </p>
           </div>
 
@@ -228,7 +232,7 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
               }`}
             >
               <Wrench className="w-3.5 h-3.5" />
-              <span>עורך כלים דינמי ושרת ({tools.length})</span>
+              <span>עורך כלים דינמי ושרת ({safeTools.length})</span>
             </button>
 
             <button
@@ -254,7 +258,7 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
               }`}
             >
               <History className="w-3.5 h-3.5" />
-              <span>היסטוריית גרסאות ושחזור ({versions.length})</span>
+              <span>היסטוריית גרסאות ושחזור ({safeVersions.length})</span>
             </button>
 
             <button
@@ -391,63 +395,69 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
             </div>
 
             <div className="space-y-2.5">
-              {behaviorRules.map((rule) => (
-                <div
-                  key={rule.id}
-                  className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-900 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={rule.enabled}
-                        disabled={Boolean(rule.locked) || !operator.canEditCloud}
-                        onChange={(e) =>
-                          onChangeBehaviorRules(
-                            behaviorRules.map((r) =>
-                              r.id === rule.id ? { ...r, enabled: e.target.checked } : r
-                            )
-                          )
-                        }
-                        className="rounded border-slate-300 text-blue-600"
-                      />
-                      <span>{rule.title}</span>
-                      {rule.locked && (
-                        <span className="text-[10px] text-emerald-700 font-medium">
-                          (נעול חוקתית)
-                        </span>
-                      )}
-                    </label>
-
-                    {!rule.locked && operator.canEditCloud && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onChangeBehaviorRules(behaviorRules.filter((r) => r.id !== rule.id))
-                        }
-                        className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                        title="מחק כלל"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  <input
-                    type="text"
-                    value={rule.instruction}
-                    disabled={Boolean(rule.locked) || !operator.canEditCloud}
-                    onChange={(e) =>
-                      onChangeBehaviorRules(
-                        behaviorRules.map((r) =>
-                          r.id === rule.id ? { ...r, instruction: e.target.value } : r
-                        )
-                      )
-                    }
-                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-700 focus:outline-none focus:border-blue-500 disabled:bg-slate-100"
-                  />
+              {safeBehaviorRules.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg">
+                  אין נתונים להצגה כרגע
                 </div>
-              ))}
+              ) : (
+                safeBehaviorRules.map((rule) => (
+                  <div
+                    key={rule.id}
+                    className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-2 text-xs font-semibold text-slate-900 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          disabled={Boolean(rule.locked) || !operator.canEditCloud}
+                          onChange={(e) =>
+                            onChangeBehaviorRules(
+                              safeBehaviorRules.map((r) =>
+                                r.id === rule.id ? { ...r, enabled: e.target.checked } : r
+                              )
+                            )
+                          }
+                          className="rounded border-slate-300 text-blue-600"
+                        />
+                        <span>{rule.title}</span>
+                        {rule.locked && (
+                          <span className="text-[10px] text-emerald-700 font-medium">
+                            (נעול חוקתית)
+                          </span>
+                        )}
+                      </label>
+
+                      {!rule.locked && operator.canEditCloud && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeBehaviorRules(safeBehaviorRules.filter((r) => r.id !== rule.id))
+                          }
+                          className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                          title="מחק כלל"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <input
+                      type="text"
+                      value={rule.instruction}
+                      disabled={Boolean(rule.locked) || !operator.canEditCloud}
+                      onChange={(e) =>
+                        onChangeBehaviorRules(
+                          safeBehaviorRules.map((r) =>
+                            r.id === rule.id ? { ...r, instruction: e.target.value } : r
+                          )
+                        )
+                      }
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-700 focus:outline-none focus:border-blue-500 disabled:bg-slate-100"
+                    />
+                  </div>
+                ))
+              )}
             </div>
 
             {operator.canEditCloud && (
@@ -540,58 +550,66 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
                 היסטוריית גרסאות ענן (cloudConfig/versions) ושחזור מהיר
               </h3>
             </div>
-            <span className="text-xs text-slate-500 tabular-nums">{versions.length} גרסאות שמורות</span>
+            <span className="text-xs text-slate-500 tabular-nums">{safeVersions.length} גרסאות שמורות</span>
           </div>
 
           <div className="space-y-3">
-            {versions.map((ver, idx) => {
-              const isCurrent = idx === 0;
-              return (
-                <div
-                  key={ver.versionId}
-                  className={`p-4 rounded-xl border flex flex-col md:flex-row md:items-center md:justify-between gap-4 ${
-                    isCurrent
-                      ? 'bg-emerald-50/50 border-emerald-200'
-                      : 'bg-slate-50 border-slate-200'
-                  }`}
-                >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-mono font-bold text-slate-900">v{ver.versionNumber}</span>
-                      {isCurrent && (
-                        <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>גרסה פעילה כרגע</span>
+            {safeVersions.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg">
+                אין נתונים להצגה כרגע
+              </div>
+            ) : (
+              safeVersions.map((ver, idx) => {
+                const isCurrent = idx === 0;
+                const verTools = Array.isArray(ver.tools) ? ver.tools : [];
+                const verRules = Array.isArray(ver.behaviorRules) ? ver.behaviorRules : [];
+                return (
+                  <div
+                    key={ver.versionId}
+                    className={`p-4 rounded-xl border flex flex-col md:flex-row md:items-center md:justify-between gap-4 ${
+                      isCurrent
+                        ? 'bg-emerald-50/50 border-emerald-200'
+                        : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-mono font-bold text-slate-900">v{ver.versionNumber}</span>
+                        {isCurrent && (
+                          <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>גרסה פעילה כרגע</span>
+                          </span>
+                        )}
+                        <span className="text-slate-400" aria-hidden="true">·</span>
+                        <span className="text-slate-600 font-medium">{ver.authorName}</span>
+                        <span className="text-slate-400" aria-hidden="true">·</span>
+                        <span className="font-mono text-slate-500 tabular-nums" dir="ltr">
+                          {new Date(ver.updatedAt).toLocaleString('he-IL')}
                         </span>
-                      )}
-                      <span className="text-slate-400" aria-hidden="true">·</span>
-                      <span className="text-slate-600 font-medium">{ver.authorName}</span>
-                      <span className="text-slate-400" aria-hidden="true">·</span>
-                      <span className="font-mono text-slate-500 tabular-nums" dir="ltr">
-                        {new Date(ver.updatedAt).toLocaleString('he-IL')}
-                      </span>
+                      </div>
+                      <div className="text-xs text-slate-800 font-medium">{ver.diffSummary}</div>
+                      <div className="text-[11px] text-slate-500 tabular-nums">
+                        כלים: {verTools.length} · כללים פעילים:{' '}
+                        {verRules.filter((r) => r.enabled).length}/{verRules.length}
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-800 font-medium">{ver.diffSummary}</div>
-                    <div className="text-[11px] text-slate-500 tabular-nums">
-                      כלים: {ver.tools.length} · כללים פעילים:{' '}
-                      {ver.behaviorRules.filter((r) => r.enabled).length}/{ver.behaviorRules.length}
-                    </div>
-                  </div>
 
-                  {!isCurrent && (
-                    <button
-                      type="button"
-                      disabled={!operator.canRollback}
-                      onClick={() => onRollbackVersion(ver.versionId)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5 text-blue-600" />
-                      <span>שחזר לגרסה זו (Rollback)</span>
-                    </button>
-                  )}
-                </div>
-              );
-            })}
+                    {!isCurrent && (
+                      <button
+                        type="button"
+                        disabled={!operator.canRollback}
+                        onClick={() => onRollbackVersion(ver.versionId)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 text-blue-600" />
+                        <span>שחזר לגרסה זו (Rollback)</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
           </div>
         </section>
       )}

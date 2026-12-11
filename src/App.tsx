@@ -313,7 +313,8 @@ export function App() {
   }, [env]);
 
   const mapCatalogRows = useCallback((rows: Array<Record<string, unknown>>) => {
-    const mappedRows: CatalogProduct[] = rows.slice(0, 40).map((r) => {
+    const safeRows = Array.isArray(rows) ? rows : [];
+    const mappedRows: CatalogProduct[] = safeRows.slice(0, 40).map((r) => {
       const sku = String(r['מק"ט (SKU)'] || r['מק״ט (SKU)'] || r.sku || '').trim();
       const existing = INITIAL_CATALOG.find((c) => c.sku === sku);
       return {
@@ -474,7 +475,8 @@ export function App() {
   const modules = useMemo(() => {
     if (loadedServerFile) {
       let currentLine = 1;
-      return loadedServerFile.blocks.map((block) => {
+      const rawBlocks = Array.isArray(loadedServerFile.blocks) ? loadedServerFile.blocks : [];
+      return rawBlocks.map((block) => {
         const override = loadedServerFile.blockOverrides[block.id];
         const finalCode = typeof override === 'string' ? override : block.code;
         const lineCount = finalCode.split('\n').length;
@@ -541,11 +543,12 @@ export function App() {
   );
 
   const geminiMetrics: GeminiKeyMetric[] = useMemo(() => {
-    if (env.geminiKeys.length > 0) {
+    const safeGeminiKeys = Array.isArray(env.geminiKeys) ? env.geminiKeys : [];
+    if (safeGeminiKeys.length > 0) {
       const seen = new Map<string, number>();
-      const rawKeys = dedupeGeminiKeys ? Array.from(new Set(env.geminiKeys)) : env.geminiKeys;
+      const rawKeys = dedupeGeminiKeys ? Array.from(new Set(safeGeminiKeys)) : safeGeminiKeys;
       return rawKeys.map((rawKey, idx) => {
-        const normalized = rawKey.trim();
+        const normalized = String(rawKey || '').trim();
         const firstIdx = seen.get(normalized);
         const isDuplicate = firstIdx !== undefined;
         if (!isDuplicate) seen.set(normalized, idx);
@@ -564,10 +567,11 @@ export function App() {
       });
     }
 
+    const safeServerMetrics = Array.isArray(serverGeminiMetrics) ? serverGeminiMetrics : [];
     if (dedupeGeminiKeys) {
-      return serverGeminiMetrics.filter((k) => !k.isDuplicate);
+      return safeServerMetrics.filter((k) => !k.isDuplicate);
     }
-    return serverGeminiMetrics;
+    return safeServerMetrics;
   }, [env.geminiKeys, serverGeminiMetrics, dedupeGeminiKeys, simRequestsCount, simAvgLatency]);
 
   const verifyCodeWithServer = useCallback(
@@ -831,9 +835,11 @@ export function App() {
     return analyzed.report;
   };
 
-  const unreadTotal = realtime.chats.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
+  const safeRealtimeChats = Array.isArray(realtime.chats) ? realtime.chats : [];
+  const safeHandoffs = Array.isArray(workspaceSync.handoffs) ? workspaceSync.handoffs : [];
+  const unreadTotal = safeRealtimeChats.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
 
-  const openHandoffsCount = workspaceSync.handoffs.filter((h) => h.status !== 'done').length;
+  const openHandoffsCount = safeHandoffs.filter((h) => h.status !== 'done').length;
 
   const navItems: Array<{
     id: StudioTab;
@@ -1067,6 +1073,7 @@ export function App() {
               soundEnabled={soundEnabled}
               localBridgeUrl={realtime.localBridgeUrl}
               noaAutoReplyEnabled={noaAutoReplyEnabled}
+              isLoading={realtime.isInitialSyncing}
               contactsMemory={workspaceSync.contacts}
               handoffs={workspaceSync.handoffs}
               calendarEvents={workspaceSync.calendarEvents}
@@ -1074,7 +1081,7 @@ export function App() {
               onSaveContactMemory={workspaceSync.upsertContactMemory}
               onMarkHandoffDone={async (phoneKey) => {
                 const normalized = normalizePhoneKey(phoneKey);
-                const targets = workspaceSync.handoffs.filter(
+                const targets = (Array.isArray(workspaceSync.handoffs) ? workspaceSync.handoffs : []).filter(
                   (h) => normalizePhoneKey(h.contactPhoneKey) === normalized && h.status !== 'done'
                 );
                 await Promise.all(
@@ -1112,6 +1119,7 @@ export function App() {
               hasCalendarToken={Boolean(workspaceSync.googleAccessToken)}
               authError={workspaceSync.authError}
               firestoreConnected={workspaceSync.firestoreConnected}
+              isLoading={workspaceSync.isSyncingOps}
               calendarBanner={workspaceSync.calendarBanner}
               contacts={workspaceSync.contacts}
               handoffs={workspaceSync.handoffs}

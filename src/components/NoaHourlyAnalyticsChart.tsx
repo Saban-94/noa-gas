@@ -169,8 +169,11 @@ export const NoaHourlyAnalyticsChart: React.FC<NoaHourlyAnalyticsChartProps> = (
     let totalRami = 0;
     const allLatencies: number[] = [];
 
-    for (const chatMessages of Object.values(messagesByChat)) {
-      const sorted = [...(chatMessages || [])].sort(
+    const safeMessagesByChat =
+      messagesByChat && typeof messagesByChat === 'object' ? messagesByChat : {};
+    for (const rawChatMessages of Object.values(safeMessagesByChat)) {
+      const chatMessages = Array.isArray(rawChatMessages) ? rawChatMessages : [];
+      const sorted = [...chatMessages].sort(
         (a, b) => (a.meta?.ts || 0) - (b.meta?.ts || 0)
       );
       let lastCustomerTs: number | null = null;

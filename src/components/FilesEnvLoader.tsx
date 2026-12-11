@@ -40,6 +40,7 @@ export const FilesEnvLoader: React.FC<FilesEnvLoaderProps> = ({
   const [pasteContent, setPasteContent] = useState<string>('');
   const [isDragging, setIsDragging] = useState(false);
   const [lastSyncedMsg, setLastSyncedMsg] = useState<string | null>(null);
+  const safeReports = Array.isArray(reports) ? reports : [];
 
   const handleFilesSelected = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -101,7 +102,8 @@ export const FilesEnvLoader: React.FC<FilesEnvLoaderProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const uniqueKeys = Array.from(new Set(env.geminiKeys.map((k) => k.trim()).filter(Boolean)));
+                      const rawKeys = Array.isArray(env.geminiKeys) ? env.geminiKeys : [];
+                      const uniqueKeys = Array.from(new Set(rawKeys.map((k) => String(k || '').trim()).filter(Boolean)));
                       const lines = [
                         '# Noa AI Server .env — נוצר מהדפדפן',
                         `BRIDGE_PORT=${env.bridgePort || '3001'}`,
@@ -223,48 +225,58 @@ export const FilesEnvLoader: React.FC<FilesEnvLoaderProps> = ({
 
           <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <h3 className="text-sm font-semibold text-slate-900 border-b border-slate-100 pb-3">
-              דוח אבחון והשלמות שבוצעו ({reports.length} קבצים מסונכרנים)
+              דוח אבחון והשלמות שבוצעו ({safeReports.length} קבצים מסונכרנים)
             </h3>
 
             <div className="space-y-3">
-              {reports.map((rep, idx) => (
-                <div
-                  key={`${rep.fileName}-${idx}`}
-                  className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5 text-xs"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 font-semibold text-slate-900">
-                      <FileText className="w-4 h-4 text-blue-600" />
-                      <span dir="ltr">{rep.fileName}</span>
-                    </div>
-                    <span className="text-slate-500 tabular-nums">
-                      {rep.linesCount} שורות · {rep.timestamp}
-                    </span>
-                  </div>
-
-                  {rep.detectedIssues.length > 0 && (
-                    <div className="space-y-1">
-                      {rep.detectedIssues.map((issue, iIdx) => (
-                        <div key={iIdx} className="flex items-start gap-1.5 text-amber-800">
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
-                          <span>{issue}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {rep.appliedFixes.length > 0 && (
-                    <div className="space-y-1">
-                      {rep.appliedFixes.map((fix, fIdx) => (
-                        <div key={fIdx} className="flex items-start gap-1.5 text-emerald-800">
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600" />
-                          <span>{fix}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+              {safeReports.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg">
+                  אין נתונים להצגה כרגע
                 </div>
-              ))}
+              ) : (
+                safeReports.map((rep, idx) => {
+                  const issues = Array.isArray(rep.detectedIssues) ? rep.detectedIssues : [];
+                  const fixes = Array.isArray(rep.appliedFixes) ? rep.appliedFixes : [];
+                  return (
+                    <div
+                      key={`${rep.fileName}-${idx}`}
+                      className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-semibold text-slate-900">
+                          <FileText className="w-4 h-4 text-blue-600" />
+                          <span dir="ltr">{rep.fileName}</span>
+                        </div>
+                        <span className="text-slate-500 tabular-nums">
+                          {rep.linesCount} שורות · {rep.timestamp}
+                        </span>
+                      </div>
+
+                      {issues.length > 0 && (
+                        <div className="space-y-1">
+                          {issues.map((issue, iIdx) => (
+                            <div key={iIdx} className="flex items-start gap-1.5 text-amber-800">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
+                              <span>{issue}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {fixes.length > 0 && (
+                        <div className="space-y-1">
+                          {fixes.map((fix, fIdx) => (
+                            <div key={fIdx} className="flex items-start gap-1.5 text-emerald-800">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600" />
+                              <span>{fix}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
             </div>
           </section>
         </div>

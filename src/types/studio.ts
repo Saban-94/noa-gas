@@ -150,6 +150,8 @@ export interface FirebaseChatRecord {
   lastMessageSource: string;
   blocked?: boolean;
   notes?: string;
+  sites?: string[];
+  recentTurns?: Array<{ role?: string; text?: string; timestamp?: string }>;
 }
 
 export interface FirebaseMessageMeta {
@@ -203,6 +205,8 @@ export interface WhatsappContactMemory {
   activeSite: string;
   mutedUntil: number;
   updatedAt: string;
+  sites?: string[];
+  recentTurns?: Array<{ role?: string; text?: string; timestamp?: string }>;
 }
 
 export interface HandoffInquiry {

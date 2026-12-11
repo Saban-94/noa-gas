@@ -46,6 +46,7 @@ import {
   fetchRamiGoogleCalendarEvents,
   RAMI_CALENDAR_EMAIL,
 } from './googleCalendarService';
+import { asArray, normalizeNoaLiveConfig } from '../utils/safeArrays';
 
 const OPS_LOCAL_CACHE_KEY = 'noa_workspace_ops_cache_v1';
 const NOA_CONFIG_LOCAL_CACHE_KEY = 'noa_live_server_config_v1';
@@ -134,11 +135,13 @@ export function useWorkspaceLiveSync(operatorPhone: string) {
     try {
       const saved = localStorage.getItem(NOA_CONFIG_LOCAL_CACHE_KEY);
       if (saved) {
-        return { ...DEFAULT_NOA_LIVE_CONFIG, ...JSON.parse(saved) };
+        return normalizeNoaLiveConfig(JSON.parse(saved), DEFAULT_NOA_LIVE_CONFIG);
       }
     } catch {}
     return DEFAULT_NOA_LIVE_CONFIG;
   });
+
+  const [isSyncingOps, setIsSyncingOps] = useState<boolean>(true);
 
   const [calendarBanner, setCalendarBanner] = useState<CalendarSyncBannerState>({
     status: 'needs_login',
@@ -199,34 +202,41 @@ export function useWorkspaceLiveSync(operatorPhone: string) {
   useEffect(() => {
     let cancelled = false;
     const pullServerFallback = async () => {
-      if (!isApiAvailable()) return;
-      const [opsRes, cfgRes] = await Promise.all([
-        safeJsonFetch<{
-          ok?: boolean;
-          contacts?: WhatsappContactMemory[];
-          handoffs?: HandoffInquiry[];
-          tasks?: NoaTaskRecord[];
-          calendarEvents?: RamiCalendarEvent[];
-        }>('/api/noa/ops-state'),
-        safeJsonFetch<{ ok?: boolean; config?: NoaLiveConfig }>('/api/noa/config?configId=noa_server_main'),
-      ]);
-      if (cancelled) return;
-      if (opsRes.ok && opsRes.data?.ok) {
-        if (Array.isArray(opsRes.data.contacts) && opsRes.data.contacts.length > 0) {
-          setContacts(opsRes.data.contacts);
-        }
-        if (Array.isArray(opsRes.data.handoffs) && opsRes.data.handoffs.length > 0) {
-          setHandoffs(opsRes.data.handoffs);
-        }
-        if (Array.isArray(opsRes.data.tasks) && opsRes.data.tasks.length > 0) {
-          setTasks(opsRes.data.tasks);
-        }
-        if (Array.isArray(opsRes.data.calendarEvents) && opsRes.data.calendarEvents.length > 0) {
-          setCalendarEvents(opsRes.data.calendarEvents);
-        }
+      if (!isApiAvailable()) {
+        setIsSyncingOps(false);
+        return;
       }
-      if (cfgRes.ok && cfgRes.data?.ok && cfgRes.data.config) {
-        setNoaLiveConfig(cfgRes.data.config);
+      try {
+        const [opsRes, cfgRes] = await Promise.all([
+          safeJsonFetch<{
+            ok?: boolean;
+            contacts?: WhatsappContactMemory[];
+            handoffs?: HandoffInquiry[];
+            tasks?: NoaTaskRecord[];
+            calendarEvents?: RamiCalendarEvent[];
+          }>('/api/noa/ops-state'),
+          safeJsonFetch<{ ok?: boolean; config?: NoaLiveConfig }>('/api/noa/config?configId=noa_server_main'),
+        ]);
+        if (cancelled) return;
+        if (opsRes.ok && opsRes.data?.ok) {
+          if (Array.isArray(opsRes.data.contacts) && opsRes.data.contacts.length > 0) {
+            setContacts(opsRes.data.contacts);
+          }
+          if (Array.isArray(opsRes.data.handoffs) && opsRes.data.handoffs.length > 0) {
+            setHandoffs(opsRes.data.handoffs);
+          }
+          if (Array.isArray(opsRes.data.tasks) && opsRes.data.tasks.length > 0) {
+            setTasks(opsRes.data.tasks);
+          }
+          if (Array.isArray(opsRes.data.calendarEvents) && opsRes.data.calendarEvents.length > 0) {
+            setCalendarEvents(opsRes.data.calendarEvents);
+          }
+        }
+        if (cfgRes.ok && cfgRes.data?.ok && cfgRes.data.config) {
+          setNoaLiveConfig((prev) => normalizeNoaLiveConfig(cfgRes.data!.config, prev));
+        }
+      } finally {
+        if (!cancelled) setIsSyncingOps(false);
       }
     };
     pullServerFallback();
@@ -252,9 +262,16 @@ export function useWorkspaceLiveSync(operatorPhone: string) {
       scopedConstraint('whatsapp_contacts'),
       (snap) => {
         setFirestoreConnected(true);
+        setIsSyncingOps(false);
         if (!snap.empty) {
-          const items = snap.docs.map((d) => {
-            const data = d.data() as Record<string, unknown>;
+          const items = asArray(snap.docs).map((d) => {
+            const data = (d.data() || {}) as Record<string, unknown>;
+            const rawSites = Array.isArray(data.sites) ? data.sites.map((s) => String(s)) : undefined;
+            const rawTurns = Array.isArray(data.recentTurns)
+              ? data.recentTurns
+              : Array.isArray(data.recent_turns)
+              ? data.recent_turns
+              : undefined;
             return {
               phoneKey: String(data.phoneKey || d.id),
               phone: String(data.phone || d.id),
@@ -268,16 +285,20 @@ export function useWorkspaceLiveSync(operatorPhone: string) {
               activeSite: String(data.activeSite || ''),
               mutedUntil: Number(data.mutedUntil || 0),
               updatedAt: toIsoSafe(data.updatedAt),
+              ...(rawSites ? { sites: rawSites } : {}),
+              ...(rawTurns ? { recentTurns: rawTurns as WhatsappContactMemory['recentTurns'] } : {}),
             };
           });
           setContacts((prev) => {
-            const byKey = new Map(prev.map((c) => [c.phoneKey, c]));
+            const safePrev = asArray(prev);
+            const byKey = new Map(safePrev.map((c) => [c.phoneKey, c]));
             for (const item of items) byKey.set(item.phoneKey, item);
             return Array.from(byKey.values());
           });
         }
       },
       (error) => {
+        setIsSyncingOps(false);
         handleFirestoreError(error, OperationType.LIST, 'whatsapp_contacts');
       }
     );
@@ -384,20 +405,24 @@ export function useWorkspaceLiveSync(operatorPhone: string) {
     const unsubConfig = onSnapshot(
       scopedConstraint('noa_configs'),
       (snap) => {
-        const mainDoc = snap.docs.find((d) => d.id === 'noa_server_main') || snap.docs[0];
+        const mainDoc = asArray(snap.docs).find((d) => d.id === 'noa_server_main') || snap.docs[0];
         if (mainDoc) {
-          const d = mainDoc.data() as Record<string, unknown>;
+          const d = (mainDoc.data() || {}) as Record<string, unknown>;
           const cfgData = (d.configData && typeof d.configData === 'object' ? d.configData : {}) as Partial<NoaLiveConfig>;
-          setNoaLiveConfig((prev) => ({
-            ...prev,
-            ...cfgData,
-            version: Number(d.version || prev.version),
-            brainProvider: d.brainProvider === 'claude' ? 'claude' : 'gemini',
-            brainModel: String(d.brainModel || prev.brainModel),
-            temperaturePercent: Math.round(Number(d.temperature ?? 0.3) * 100),
-            systemPrompt: String(d.systemPrompt || prev.systemPrompt),
-            ownerPhone: String(d.ownerPhone || prev.ownerPhone),
-          }));
+          setNoaLiveConfig((prev) =>
+            normalizeNoaLiveConfig(
+              {
+                ...cfgData,
+                version: Number(d.version || prev.version),
+                brainProvider: d.brainProvider === 'claude' ? 'claude' : 'gemini',
+                brainModel: String(d.brainModel || prev.brainModel),
+                temperaturePercent: Math.round(Number(d.temperature ?? 0.3) * 100),
+                systemPrompt: String(d.systemPrompt || prev.systemPrompt),
+                ownerPhone: String(d.ownerPhone || prev.ownerPhone),
+              },
+              prev
+            )
+          );
         }
       },
       (error) => {
@@ -863,6 +888,7 @@ export function useWorkspaceLiveSync(operatorPhone: string) {
     googleAccessToken,
     authError,
     firestoreConnected,
+    isSyncingOps,
     calendarBanner,
     contacts,
     handoffs,

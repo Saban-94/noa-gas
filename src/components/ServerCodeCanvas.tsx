@@ -79,6 +79,15 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
   onSaveTool,
   onDeleteTool,
 }) => {
+  const safeModules = Array.isArray(modules) ? modules : [];
+  const safeTools = Array.isArray(tools) ? tools : [];
+  const safeRepairs = Array.isArray(autoRepair?.repairs) ? autoRepair.repairs : [];
+  const safeRawErrors = Array.isArray(autoRepair?.rawErrorsBeforeRepair)
+    ? autoRepair.rawErrorsBeforeRepair
+    : [];
+  const safeValidationErrors = Array.isArray(validation?.errors) ? validation.errors : [];
+  const safeNodeErrors = Array.isArray(nodeVerifyState?.errors) ? nodeVerifyState.errors : [];
+
   const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({
     env_loader: false,
     central_brain_tasks: false,
@@ -111,6 +120,7 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
     { name: 'query', type: 'string', description: 'ערך לחיפוש', required: true },
   ]);
   const [toolFormMsg, setToolFormMsg] = useState<string | null>(null);
+  const safeToolParams = Array.isArray(toolParams) ? toolParams : [];
 
   const toggleExpand = (id: string) => {
     setExpandedModules((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -153,13 +163,14 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
   };
 
   const handleEditToolLoad = (tool: ServerToolDef) => {
+    const tParams = Array.isArray(tool.params) ? tool.params : [];
     setEditingToolId(tool.id);
     setToolName(tool.name);
     setToolDesc(tool.description);
     setToolCircle(tool.circle);
     setToolGasAction(tool.gasAction);
     setToolGasMethod(tool.gasMethod);
-    setToolParams(tool.params.length > 0 ? [...tool.params] : []);
+    setToolParams(tParams.length > 0 ? [...tParams] : []);
     setToolFormMsg(null);
   };
 
@@ -175,17 +186,19 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
 
   const handleAddParam = () => {
     setToolParams((prev) => [
-      ...prev,
+      ...(Array.isArray(prev) ? prev : []),
       { name: '', type: 'string', description: '', required: false },
     ]);
   };
 
   const handleParamChange = (idx: number, patch: Partial<ToolParamDef>) => {
-    setToolParams((prev) => prev.map((p, i) => (i === idx ? { ...p, ...patch } : p)));
+    setToolParams((prev) =>
+      (Array.isArray(prev) ? prev : []).map((p, i) => (i === idx ? { ...p, ...patch } : p))
+    );
   };
 
   const handleRemoveParam = (idx: number) => {
-    setToolParams((prev) => prev.filter((_, i) => i !== idx));
+    setToolParams((prev) => (Array.isArray(prev) ? prev : []).filter((_, i) => i !== idx));
   };
 
   const handleSubmitTool = (e: React.FormEvent) => {
@@ -204,8 +217,8 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
       return;
     }
 
-    const existing = editingToolId ? tools.find((t) => t.id === editingToolId) : null;
-    const cleanedParams = toolParams
+    const existing = editingToolId ? safeTools.find((t) => t.id === editingToolId) : null;
+    const cleanedParams = safeToolParams
       .filter((p) => p.name.trim())
       .map((p) => ({
         ...p,
@@ -258,7 +271,7 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
 
               {autoRepair.wasRepaired && isOverallValid && (
                 <span className="text-xs font-medium text-blue-700">
-                  · תוקן אוטומטית ({autoRepair.repairs.length} תיקונים דטרמיניסטיים)
+                  · תוקן אוטומטית ({safeRepairs.length} תיקונים דטרמיניסטיים)
                 </span>
               )}
             </div>
@@ -347,13 +360,13 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
               </span>
             </div>
             <div className="flex items-center gap-3 text-xs tabular-nums">
-              {autoRepair.rawErrorsBeforeRepair.length > 0 && (
+              {safeRawErrors.length > 0 && (
                 <span className="text-amber-800 font-medium">
-                  אותרו {autoRepair.rawErrorsBeforeRepair.length} קטיעות/שגיאות במקור
+                  אותרו {safeRawErrors.length} קטיעות/שגיאות במקור
                 </span>
               )}
               <span className={isOverallValid ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
-                {isOverallValid ? 'מצב נוכחי: 0 שגיאות תחביר' : `${validation.errors.length + nodeVerifyState.errors.length} שגיאות שנותרו`}
+                {isOverallValid ? 'מצב נוכחי: 0 שגיאות תחביר' : `${safeValidationErrors.length + safeNodeErrors.length} שגיאות שנותרו`}
               </span>
               {autoRepair.wasRepaired && (
                 <button
@@ -367,9 +380,9 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
             </div>
           </div>
 
-          {autoRepair.repairs.length > 0 ? (
+          {safeRepairs.length > 0 ? (
             <ul className="space-y-1.5 pt-1">
-              {autoRepair.repairs.map((item) => (
+              {safeRepairs.map((item) => (
                 <li
                   key={item.id}
                   className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white/90 border border-emerald-200/80 rounded-md px-3 py-2"
@@ -414,7 +427,7 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
         {/* Display remaining syntax errors if any */}
         {(!validation.valid || nodeVerifyState.status === 'invalid') && (
           <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg space-y-1">
-            {[...validation.errors, ...nodeVerifyState.errors].map((err, idx) => (
+            {[...safeValidationErrors, ...safeNodeErrors].map((err, idx) => (
               <div key={idx} className="text-xs text-red-800 flex items-center gap-2 tabular-nums">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-red-600" />
                 <span>
@@ -551,11 +564,16 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Modules List (8 cols) */}
         <div className="xl:col-span-8 space-y-4">
-          {modules.map((mod) => {
-            const isExpanded = expandedModules[mod.id] ?? (mod.id.startsWith('loaded_block_') ? mod.order >= modules.length - 1 : false);
-            const isEditing = editingModuleId === mod.id;
-            const isCopied = copiedModuleId === mod.id;
-            const codeLines = mod.code.split('\n');
+          {safeModules.length === 0 ? (
+            <div className="bg-white border border-dashed border-slate-200 rounded-xl p-8 text-center text-xs text-slate-500">
+              אין נתונים להצגה כרגע
+            </div>
+          ) : (
+            safeModules.map((mod) => {
+              const isExpanded = expandedModules[mod.id] ?? (mod.id.startsWith('loaded_block_') ? mod.order >= safeModules.length - 1 : false);
+              const isEditing = editingModuleId === mod.id;
+              const isCopied = copiedModuleId === mod.id;
+              const codeLines = String(mod.code || '').split('\n');
 
             return (
               <article
@@ -671,7 +689,8 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
                 )}
               </article>
             );
-          })}
+            })
+          )}
         </div>
 
         {/* Add / Edit Tool Builder Sidebar (4 cols) */}
@@ -683,7 +702,7 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
                 {editingToolId ? 'עריכת כלי קיים' : 'מחולל כלים דינמי'}
               </h2>
             </div>
-            <span className="text-xs text-slate-500 tabular-nums">{tools.length} כלים פעילים</span>
+            <span className="text-xs text-slate-500 tabular-nums">{safeTools.length} כלים פעילים</span>
           </div>
 
           <form onSubmit={handleSubmitTool} className="space-y-4">
@@ -763,7 +782,7 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
             {/* Parameters builder */}
             <div className="space-y-2 pt-1">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-700">פרמטרים ({toolParams.length})</span>
+                <span className="text-xs font-medium text-slate-700">פרמטרים ({safeToolParams.length})</span>
                 <button
                   type="button"
                   onClick={handleAddParam}
@@ -774,7 +793,7 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
                 </button>
               </div>
 
-              {toolParams.map((param, idx) => (
+              {safeToolParams.map((param, idx) => (
                 <div key={idx} className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
                   <div className="flex items-center gap-2">
                     <input
@@ -856,44 +875,50 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
           <div className="pt-3 border-t border-slate-100 space-y-2">
             <h3 className="text-xs font-semibold text-slate-700">כלים רשומים ב-BRAIN_TOOLS</h3>
             <div className="max-h-64 overflow-y-auto studio-scroll divide-y divide-slate-100 border border-slate-200 rounded-lg">
-              {tools.map((tool) => (
-                <div
-                  key={tool.id}
-                  className="px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-50"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-mono font-semibold text-slate-900 truncate" dir="ltr">
-                        {tool.name}
-                      </span>
-                      <span className="text-xs text-slate-500">
-                        · {tool.gasMethod} ({tool.gasAction})
-                      </span>
+              {safeTools.length === 0 ? (
+                <div className="p-5 text-center text-xs text-slate-500">
+                  אין נתונים להצגה כרגע
+                </div>
+              ) : (
+                safeTools.map((tool) => (
+                  <div
+                    key={tool.id}
+                    className="px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-50"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-mono font-semibold text-slate-900 truncate" dir="ltr">
+                          {tool.name}
+                        </span>
+                        <span className="text-xs text-slate-500">
+                          · {tool.gasMethod} ({tool.gasAction})
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 truncate mt-0.5">{tool.description}</p>
                     </div>
-                    <p className="text-xs text-slate-500 truncate mt-0.5">{tool.description}</p>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => handleEditToolLoad(tool)}
-                      className="p-1.5 text-slate-500 hover:text-blue-600 rounded hover:bg-blue-50 cursor-pointer"
-                      aria-label={`ערוך ${tool.name}`}
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                    </button>
-                    {!tool.isCore && (
+                    <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => onDeleteTool(tool.id)}
-                        className="p-1.5 text-slate-400 hover:text-red-600 rounded hover:bg-red-50 cursor-pointer"
-                        aria-label={`מחק ${tool.name}`}
+                        onClick={() => handleEditToolLoad(tool)}
+                        className="p-1.5 text-slate-500 hover:text-blue-600 rounded hover:bg-blue-50 cursor-pointer"
+                        aria-label={`ערוך ${tool.name}`}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Edit3 className="w-3.5 h-3.5" />
                       </button>
-                    )}
+                      {!tool.isCore && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteTool(tool.id)}
+                          className="p-1.5 text-slate-400 hover:text-red-600 rounded hover:bg-red-50 cursor-pointer"
+                          aria-label={`מחק ${tool.name}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                ))
+              )}
             </div>
           </div>
         </aside>

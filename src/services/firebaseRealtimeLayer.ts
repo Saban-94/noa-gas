@@ -38,6 +38,7 @@ import {
   setAllowLocalBridge,
   subscribeTransport,
 } from './clientTransport';
+import { asArray, normalizeMessagesByChat } from '../utils/safeArrays';
 
 const LOCAL_REALTIME_CACHE_KEY = 'noa_gas_canvas_v2_realtime_cache';
 const LOCAL_BRIDGE_URL_KEY = 'noa_gas_local_bridge_url';
@@ -96,14 +97,15 @@ export function exportChatHistory(
     return;
   }
 
+  const safeMessages = asArray(messages);
   const lines = [
     `=== היסטוריית שיחה: ${chat.name} (${chat.phone}) ===`,
     `סוג: ${chat.chatType === 'dispatch_group' ? 'קבוצת סידור' : 'שיחה פרטית'} | מצב עבודה: ${chat.workMode}`,
     '============================================================',
     '',
-    ...messages.map(
+    ...safeMessages.map(
       (m) =>
-        `[${m.meta.timestamp}] ${m.meta.sender} (${m.meta.source}) [${m.meta.readStatus}]:\n${m.text}\n`
+        `[${m.meta?.timestamp || ''}] ${m.meta?.sender || ''} (${m.meta?.source || ''}) [${m.meta?.readStatus || ''}]:\n${m.text || ''}\n`
     ),
   ];
   const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
@@ -154,12 +156,14 @@ export function useFirebaseRealtimeLayer(
       const cached = localStorage.getItem(LOCAL_REALTIME_CACHE_KEY);
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (parsed.messagesByChat) return parsed.messagesByChat;
+        const normalized = normalizeMessagesByChat(parsed?.messagesByChat);
+        if (Object.keys(normalized).length > 0) return normalized;
       }
     } catch {}
     return INITIAL_FIREBASE_MESSAGES;
   });
 
+  const [isInitialSyncing, setIsInitialSyncing] = useState<boolean>(true);
   const [alerts, setAlerts] = useState<RealtimeAlertItem[]>(INITIAL_ALERTS);
   const [cloudConfig, setCloudConfig] = useState<CloudConfigPayload>({
     tools: INITIAL_TOOLS,
@@ -355,12 +359,21 @@ export function useFirebaseRealtimeLayer(
 
   const applyRealtimeEvent = useCallback((event: string, data: Record<string, unknown>) => {
     if (event === 'state_sync') {
+      setIsInitialSyncing(false);
       if (Array.isArray(data.chats)) setChats(data.chats as FirebaseChatRecord[]);
       if (data.messages) {
-        setMessagesByChat(data.messages as Record<string, FirebaseMessageRecord[]>);
+        setMessagesByChat(normalizeMessagesByChat(data.messages));
       }
       if (Array.isArray(data.alerts)) setAlerts(data.alerts as RealtimeAlertItem[]);
-      if (data.cloudConfig) setCloudConfig(data.cloudConfig as CloudConfigPayload);
+      if (data.cloudConfig && typeof data.cloudConfig === 'object') {
+        const rawCfg = data.cloudConfig as Partial<CloudConfigPayload>;
+        setCloudConfig((prev) => ({
+          ...prev,
+          ...rawCfg,
+          tools: Array.isArray(rawCfg.tools) ? rawCfg.tools : prev.tools,
+          behaviorRules: Array.isArray(rawCfg.behaviorRules) ? rawCfg.behaviorRules : prev.behaviorRules,
+        }));
+      }
       if (Array.isArray(data.versions)) setVersions(data.versions as CloudConfigVersion[]);
       if (data.firebaseSyncStatus) {
         const fs = data.firebaseSyncStatus as FirebaseSyncStatus;
@@ -378,7 +391,7 @@ export function useFirebaseRealtimeLayer(
       const chat = data.chat as FirebaseChatRecord | undefined;
       const messages = data.messages as FirebaseMessageRecord[] | undefined;
       if (chat) {
-        setChats((prev) => prev.map((c) => (c.chatId === chat.chatId ? chat : c)));
+        setChats((prev) => asArray(prev).map((c) => (c.chatId === chat.chatId ? chat : c)));
       }
       if (chat && Array.isArray(messages)) {
         setMessagesByChat((prev) => ({ ...prev, [chat.chatId]: messages }));
@@ -740,24 +753,28 @@ export function useFirebaseRealtimeLayer(
 
     const connectRealtime = async () => {
       if (closed) return;
-      const available = await ensureApiAvailability();
-      if (!available) {
-        setSyncStatus((prev) => ({
-          ...prev,
-          apiAvailable: false,
-          wsConnected: false,
-          sseConnected: false,
-          mode: 'offline_browser_cache',
-          transportLabel: 'Firebase RTDB ישיר + GAS (Static Host)',
-          detail: 'שרת /api אינו פעיל בסביבה זו — מסנכרן ישירות מול Firebase RTDB ו-Apps Script.',
-        }));
-        await startDirectRtdbFallback();
-        return;
-      }
+      try {
+        const available = await ensureApiAvailability();
+        if (!available) {
+          setSyncStatus((prev) => ({
+            ...prev,
+            apiAvailable: false,
+            wsConnected: false,
+            sseConnected: false,
+            mode: 'offline_browser_cache',
+            transportLabel: 'Firebase RTDB ישיר + GAS (Static Host)',
+            detail: 'שרת /api אינו פעיל בסביבה זו — מסנכרן ישירות מול Firebase RTDB ו-Apps Script.',
+          }));
+          await startDirectRtdbFallback();
+          return;
+        }
 
-      connectWebSocket();
-      if (canAutoProbeLocalBridge()) {
-        connectLocalBridgeSse();
+        connectWebSocket();
+        if (canAutoProbeLocalBridge()) {
+          connectLocalBridgeSse();
+        }
+      } finally {
+        if (!closed) setIsInitialSyncing(false);
       }
     };
 
@@ -1159,6 +1176,7 @@ export function useFirebaseRealtimeLayer(
     cloudConfig,
     versions,
     syncStatus,
+    isInitialSyncing,
     localBridgeUrl,
     setLocalBridgeUrl,
     syncWithLocalBridge,

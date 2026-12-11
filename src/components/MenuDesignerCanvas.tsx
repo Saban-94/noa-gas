@@ -96,15 +96,25 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
   onDownloadFullServerCode,
   onOpenServerCodeStudio,
 }) => {
+  const safeMediaAssets = useMemo(
+    () => (Array.isArray(mediaAssets) ? mediaAssets : []),
+    [mediaAssets]
+  );
+  const safeChats = useMemo(() => (Array.isArray(chats) ? chats : []), [chats]);
+  const safeRoutes = useMemo(
+    () => (Array.isArray(menuDesign?.routes) ? menuDesign.routes : []),
+    [menuDesign?.routes]
+  );
+
   const [subTab, setSubTab] = useState<DesignerSubTab>('builder');
   const [previewKnownCustomer, setPreviewKnownCustomer] = useState<boolean>(true);
   const [previewCustomerName, setPreviewCustomerName] = useState<string>('משה קבלן');
   const [simulatedChoiceDigit, setSimulatedChoiceDigit] = useState<string | null>(null);
   const [targetChatId, setTargetChatId] = useState<string>(() => {
-    const firstPrivate = chats.find(
+    const firstPrivate = safeChats.find(
       (c) => c.chatType === 'private' && !c.blocked && !c.phone.includes('505227724')
     );
-    return firstPrivate?.chatId || chats[0]?.chatId || '';
+    return firstPrivate?.chatId || safeChats[0]?.chatId || '';
   });
 
   const [isSaving, setIsSaving] = useState(false);
@@ -124,18 +134,18 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
   const [newMediaAccent, setNewMediaAccent] = useState('#008069');
 
   const heroAsset = useMemo(
-    () => mediaAssets.find((m) => m.key === menuDesign.heroMediaKey) || mediaAssets[0],
-    [mediaAssets, menuDesign.heroMediaKey]
+    () => safeMediaAssets.find((m) => m.key === menuDesign.heroMediaKey) || safeMediaAssets[0],
+    [safeMediaAssets, menuDesign.heroMediaKey]
   );
 
   const orderSuccessAsset = useMemo(
-    () => mediaAssets.find((m) => m.key === menuDesign.orderSuccessMediaKey),
-    [mediaAssets, menuDesign.orderSuccessMediaKey]
+    () => safeMediaAssets.find((m) => m.key === menuDesign.orderSuccessMediaKey),
+    [safeMediaAssets, menuDesign.orderSuccessMediaKey]
   );
 
   const meetingSuccessAsset = useMemo(
-    () => mediaAssets.find((m) => m.key === menuDesign.meetingSuccessMediaKey),
-    [mediaAssets, menuDesign.meetingSuccessMediaKey]
+    () => safeMediaAssets.find((m) => m.key === menuDesign.meetingSuccessMediaKey),
+    [safeMediaAssets, menuDesign.meetingSuccessMediaKey]
   );
 
   const previewText = useMemo(
@@ -146,30 +156,30 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
   const simulatedRoute = useMemo(
     () =>
       simulatedChoiceDigit
-        ? menuDesign.routes.find((r) => r.enabled && r.digit === simulatedChoiceDigit) || null
+        ? safeRoutes.find((r) => r.enabled && r.digit === simulatedChoiceDigit) || null
         : null,
-    [menuDesign.routes, simulatedChoiceDigit]
+    [safeRoutes, simulatedChoiceDigit]
   );
 
   const simulatedRouteAsset = useMemo(
     () =>
       simulatedRoute?.attachMediaKey
-        ? mediaAssets.find((m) => m.key === simulatedRoute.attachMediaKey) || null
+        ? safeMediaAssets.find((m) => m.key === simulatedRoute.attachMediaKey) || null
         : null,
-    [simulatedRoute, mediaAssets]
+    [simulatedRoute, safeMediaAssets]
   );
 
   const serverMenuSnippet = useMemo(
-    () => generateNoaServerMenuSnippet(menuDesign, mediaAssets),
-    [menuDesign, mediaAssets]
+    () => generateNoaServerMenuSnippet(menuDesign, safeMediaAssets),
+    [menuDesign, safeMediaAssets]
   );
 
   const mediaStudioMjsContent = useMemo(
-    () => generateUpdatedMediaStudioMjs(menuDesign, mediaAssets),
-    [menuDesign, mediaAssets]
+    () => generateUpdatedMediaStudioMjs(menuDesign, safeMediaAssets),
+    [menuDesign, safeMediaAssets]
   );
 
-  const mediaSheetCsv = useMemo(() => generateMediaSheetCsv(mediaAssets), [mediaAssets]);
+  const mediaSheetCsv = useMemo(() => generateMediaSheetCsv(safeMediaAssets), [safeMediaAssets]);
 
   const handleCopy = async (id: string, text: string) => {
     await navigator.clipboard.writeText(text);
@@ -180,21 +190,21 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
   const handleUpdateRoute = (routeId: string, patch: Partial<MenuRouteConfig>) => {
     onChangeMenuDesign({
       ...menuDesign,
-      routes: menuDesign.routes.map((r) => (r.id === routeId ? { ...r, ...patch } : r)),
+      routes: safeRoutes.map((r) => (r.id === routeId ? { ...r, ...patch } : r)),
     });
   };
 
   const handleMoveRoute = (idx: number, dir: -1 | 1) => {
     const nextIdx = idx + dir;
-    if (nextIdx < 0 || nextIdx >= menuDesign.routes.length) return;
-    const copy = [...menuDesign.routes];
+    if (nextIdx < 0 || nextIdx >= safeRoutes.length) return;
+    const copy = [...safeRoutes];
     const [moved] = copy.splice(idx, 1);
     copy.splice(nextIdx, 0, moved);
     onChangeMenuDesign({ ...menuDesign, routes: copy });
   };
 
   const handleAddRoute = () => {
-    const nextNum = String(menuDesign.routes.length + 1);
+    const nextNum = String(safeRoutes.length + 1);
     const emojiMap: Record<string, string> = {
       '1': '1️⃣',
       '2': '2️⃣',
@@ -214,14 +224,14 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
       attachMediaKey: '',
       enabled: true,
     };
-    onChangeMenuDesign({ ...menuDesign, routes: [...menuDesign.routes, nextRoute] });
+    onChangeMenuDesign({ ...menuDesign, routes: [...safeRoutes, nextRoute] });
   };
 
   const handleDeleteRoute = (routeId: string) => {
-    if (menuDesign.routes.length <= 1) return;
+    if (safeRoutes.length <= 1) return;
     onChangeMenuDesign({
       ...menuDesign,
-      routes: menuDesign.routes.filter((r) => r.id !== routeId),
+      routes: safeRoutes.filter((r) => r.id !== routeId),
     });
   };
 
@@ -238,11 +248,11 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
       badgeText: newMediaBadge || newMediaKey,
       accentColor: newMediaAccent,
     });
-    const existingIdx = mediaAssets.findIndex((m) => m.key === asset.key);
+    const existingIdx = safeMediaAssets.findIndex((m) => m.key === asset.key);
     if (existingIdx >= 0) {
-      onChangeMediaAssets(mediaAssets.map((m, i) => (i === existingIdx ? asset : m)));
+      onChangeMediaAssets(safeMediaAssets.map((m, i) => (i === existingIdx ? asset : m)));
     } else {
-      onChangeMediaAssets([...mediaAssets, asset]);
+      onChangeMediaAssets([...safeMediaAssets, asset]);
     }
     setNewMediaKey('');
     setNewMediaLabel('');
@@ -275,7 +285,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
     if (!targetChatId) return;
     setIsSendingToChat(true);
     setBanner(null);
-    const targetChat = chats.find((c) => c.chatId === targetChatId);
+    const targetChat = safeChats.find((c) => c.chatId === targetChatId);
     const personalizedText = renderMenuPreviewText(
       menuDesign,
       targetChat?.name || previewCustomerName,
@@ -298,7 +308,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
   };
 
   const detectedPreviewDriveId = extractDriveFileId(newMediaUrl);
-  const selectableChats = chats.filter(
+  const selectableChats = safeChats.filter(
     (c) => c.chatType === 'private' && !c.blocked && !c.phone.includes('505227724')
   );
 
@@ -389,7 +399,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
               }`}
             >
               <ImageIcon className="w-3.5 h-3.5 text-[#008069]" />
-              <span>מדיה ומאגר_מדיה ({mediaAssets.length})</span>
+              <span>מדיה ומאגר_מדיה ({safeMediaAssets.length})</span>
             </button>
             <button
               type="button"
@@ -492,8 +502,13 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                   </label>
                 </div>
 
+                {safeMediaAssets.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg">
+                    אין נתונים להצגה כרגע
+                  </div>
+                ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  {mediaAssets.map((asset) => {
+                  {safeMediaAssets.map((asset) => {
                     const selected = menuDesign.heroMediaKey === asset.key;
                     return (
                       <button
@@ -534,6 +549,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                     );
                   })}
                 </div>
+                )}
               </div>
 
               {/* Header / Greeting / Footer Editor */}
@@ -627,7 +643,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">
-                      3. מסלולי התפריט ({menuDesign.routes.filter((r) => r.enabled).length} פעילים)
+                      3. מסלולי התפריט ({safeRoutes.filter((r) => r.enabled).length} פעילים)
                     </h3>
                     <p className="text-xs text-slate-500">
                       כל מסלול משייך ספרת בחירה, Stage בשרת, מענה אוטומטי וכרטיס מדיה ממאגר_מדיה
@@ -644,7 +660,12 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                 </div>
 
                 <div className="space-y-3">
-                  {menuDesign.routes.map((route, idx) => (
+                  {safeRoutes.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg">
+                      אין נתונים להצגה כרגע
+                    </div>
+                  ) : (
+                    safeRoutes.map((route, idx) => (
                     <div
                       key={route.id}
                       className={`border rounded-xl p-3 space-y-2.5 ${
@@ -685,7 +706,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                           <button
                             type="button"
                             onClick={() => handleMoveRoute(idx, 1)}
-                            disabled={idx === menuDesign.routes.length - 1}
+                            disabled={idx === safeRoutes.length - 1}
                             title="הורד למטה"
                             className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md hover:bg-white disabled:opacity-40 cursor-pointer"
                           >
@@ -694,7 +715,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                           <button
                             type="button"
                             onClick={() => handleDeleteRoute(route.id)}
-                            disabled={menuDesign.routes.length <= 1}
+                            disabled={safeRoutes.length <= 1}
                             title="מחק מסלול"
                             className="p-1.5 text-red-500 hover:text-red-700 rounded-md hover:bg-red-50 disabled:opacity-40 cursor-pointer"
                           >
@@ -768,7 +789,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                             className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg"
                           >
                             <option value="">טקסט בלבד (ללא תמונה)</option>
-                            {mediaAssets.map((m) => (
+                            {safeMediaAssets.map((m) => (
                               <option key={m.key} value={m.key}>
                                 {m.label} ({m.key})
                               </option>
@@ -791,7 +812,8 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                         />
                       </label>
                     </div>
-                  ))}
+                  ))
+                  )}
                 </div>
               </div>
 
@@ -810,7 +832,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                       }
                       className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                     >
-                      {mediaAssets.map((m) => (
+                      {safeMediaAssets.map((m) => (
                         <option key={m.key} value={m.key}>
                           {m.label} ({m.key})
                         </option>
@@ -830,7 +852,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                       }
                       className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg"
                     >
-                      {mediaAssets.map((m) => (
+                      {safeMediaAssets.map((m) => (
                         <option key={m.key} value={m.key}>
                           {m.label} ({m.key})
                         </option>
@@ -971,8 +993,13 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
               </form>
 
               {/* Media Grid */}
+              {safeMediaAssets.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 bg-white border border-dashed border-slate-200 rounded-xl">
+                  אין נתונים להצגה כרגע
+                </div>
+              ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {mediaAssets.map((asset) => {
+                {safeMediaAssets.map((asset) => {
                   const isHero = menuDesign.heroMediaKey === asset.key;
                   return (
                     <div
@@ -1031,12 +1058,12 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                             >
                               תמונה ישירה ↗
                             </a>
-                            {mediaAssets.length > 1 && (
+                            {safeMediaAssets.length > 1 && (
                               <button
                                 type="button"
                                 onClick={() =>
                                   onChangeMediaAssets(
-                                    mediaAssets.filter((m) => m.key !== asset.key)
+                                    safeMediaAssets.filter((m) => m.key !== asset.key)
                                   )
                                 }
                                 title="הסר פריט"
@@ -1052,6 +1079,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                   );
                 })}
               </div>
+              )}
             </div>
           )}
 
@@ -1174,21 +1202,29 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {mediaAssets.map((m) => (
-                      <tr key={m.key} className="hover:bg-slate-50">
-                        <td className="py-2 px-3 font-mono text-[11px] font-semibold text-blue-700" dir="ltr">
-                          {m.key}
-                        </td>
-                        <td className="py-2 px-3 font-medium text-slate-900">{m.label}</td>
-                        <td className="py-2 px-3 text-slate-600">{m.badgeText}</td>
-                        <td className="py-2 px-3 text-slate-600">
-                          {m.isDrive ? 'Drive → lh3' : 'GitHub'}
-                        </td>
-                        <td className="py-2 px-3 font-mono text-[10px] text-slate-500 max-w-[260px] truncate" dir="ltr">
-                          {m.imageUrl}
+                    {safeMediaAssets.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-6 text-center text-xs text-slate-500">
+                          אין נתונים להצגה כרגע
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      safeMediaAssets.map((m) => (
+                        <tr key={m.key} className="hover:bg-slate-50">
+                          <td className="py-2 px-3 font-mono text-[11px] font-semibold text-blue-700" dir="ltr">
+                            {m.key}
+                          </td>
+                          <td className="py-2 px-3 font-medium text-slate-900">{m.label}</td>
+                          <td className="py-2 px-3 text-slate-600">{m.badgeText}</td>
+                          <td className="py-2 px-3 text-slate-600">
+                            {m.isDrive ? 'Drive → lh3' : 'GitHub'}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-[10px] text-slate-500 max-w-[260px] truncate" dir="ltr">
+                            {m.imageUrl}
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -1380,7 +1416,7 @@ export const MenuDesignerCanvas: React.FC<MenuDesignerCanvasProps> = ({
                 >
                   0 · תפריט ראשי
                 </button>
-                {menuDesign.routes
+                {safeRoutes
                   .filter((r) => r.enabled)
                   .map((r) => (
                     <button

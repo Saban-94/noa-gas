@@ -37,6 +37,7 @@ interface RamiCalendarAndOpsPanelProps {
   authError: string | null;
   firestoreConnected: boolean;
   calendarBanner: CalendarSyncBannerState;
+  isLoading?: boolean;
   contacts: WhatsappContactMemory[];
   handoffs: HandoffInquiry[];
   tasks: NoaTaskRecord[];
@@ -98,6 +99,7 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
   authError,
   firestoreConnected,
   calendarBanner,
+  isLoading = false,
   contacts,
   handoffs,
   tasks,
@@ -110,6 +112,11 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
   onUpsertTask,
   onScheduleMeeting,
 }) => {
+  const safeContacts = Array.isArray(contacts) ? contacts : [];
+  const safeHandoffs = Array.isArray(handoffs) ? handoffs : [];
+  const safeTasks = Array.isArray(tasks) ? tasks : [];
+  const safeCalendarEvents = Array.isArray(calendarEvents) ? calendarEvents : [];
+
   const [contextFilter, setContextFilter] = useState<'all' | ContextScope>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | OperationalStatusTag>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -125,7 +132,7 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
   const [showScheduleModal, setShowScheduleModal] = useState(false);
   const [meetingTitle, setMeetingTitle] = useState('');
   const [meetingContactKey, setMeetingContactKey] = useState(
-    contacts[0]?.phoneKey || '972549644335'
+    safeContacts[0]?.phoneKey || '972549644335'
   );
   const [meetingDate, setMeetingDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [meetingTime, setMeetingTime] = useState('11:00');
@@ -140,7 +147,7 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
   const filteredEvents = useMemo(() => {
-    return calendarEvents.filter((ev) => {
+    return safeCalendarEvents.filter((ev) => {
       if (contextFilter !== 'all' && ev.contextScope !== contextFilter) return false;
       if (normalizedQuery) {
         const hay = `${ev.title} ${ev.participantName} ${ev.contactPhoneKey} ${ev.notes}`.toLowerCase();
@@ -148,10 +155,10 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
       }
       return true;
     });
-  }, [calendarEvents, contextFilter, normalizedQuery]);
+  }, [safeCalendarEvents, contextFilter, normalizedQuery]);
 
   const filteredHandoffs = useMemo(() => {
-    return handoffs.filter((h) => {
+    return safeHandoffs.filter((h) => {
       if (contextFilter !== 'all' && h.contextScope !== contextFilter) return false;
       if (statusFilter !== 'all' && h.status !== statusFilter) return false;
       if (normalizedQuery) {
@@ -160,10 +167,10 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
       }
       return true;
     });
-  }, [handoffs, contextFilter, statusFilter, normalizedQuery]);
+  }, [safeHandoffs, contextFilter, statusFilter, normalizedQuery]);
 
   const filteredTasks = useMemo(() => {
-    return tasks.filter((t) => {
+    return safeTasks.filter((t) => {
       if (t.kind !== taskViewKind) return false;
       if (statusFilter !== 'all' && t.status !== statusFilter) return false;
       if (normalizedQuery) {
@@ -172,10 +179,10 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
       }
       return true;
     });
-  }, [tasks, taskViewKind, statusFilter, normalizedQuery]);
+  }, [safeTasks, taskViewKind, statusFilter, normalizedQuery]);
 
   const filteredContacts = useMemo(() => {
-    return contacts.filter((c) => {
+    return safeContacts.filter((c) => {
       if (contextFilter !== 'all' && c.contextScope !== contextFilter) return false;
       if (statusFilter !== 'all' && c.statusTag !== statusFilter) return false;
       if (normalizedQuery) {
@@ -184,11 +191,11 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
       }
       return true;
     });
-  }, [contacts, contextFilter, statusFilter, normalizedQuery]);
+  }, [safeContacts, contextFilter, statusFilter, normalizedQuery]);
 
   const selectedMeetingContact = useMemo(
-    () => contacts.find((c) => c.phoneKey === meetingContactKey),
-    [contacts, meetingContactKey]
+    () => safeContacts.find((c) => c.phoneKey === meetingContactKey),
+    [safeContacts, meetingContactKey]
   );
 
   const handleCreateTask = async (e: React.FormEvent) => {
@@ -280,11 +287,11 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
                   : 'מצב גיבוי מקומי + שרת'}
               </span>
               <span aria-hidden="true">·</span>
-              <span>פניות פתוחות: {handoffs.filter((h) => h.status !== 'done').length}</span>
+              <span>פניות פתוחות: {safeHandoffs.filter((h) => h.status !== 'done').length}</span>
               <span aria-hidden="true">·</span>
-              <span>משימות פתוחות: {tasks.filter((t) => t.status !== 'done').length}</span>
+              <span>משימות פתוחות: {safeTasks.filter((t) => t.status !== 'done').length}</span>
               <span aria-hidden="true">·</span>
-              <span>פגישות מקושרות: {calendarEvents.length}</span>
+              <span>פגישות מקושרות: {safeCalendarEvents.length}</span>
             </div>
           </div>
 
@@ -433,9 +440,14 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
               </span>
             </div>
 
-            {filteredEvents.length === 0 ? (
+            {isLoading || calendarBanner.status === 'syncing' ? (
+              <div className="p-8 text-center space-y-2">
+                <div className="w-5 h-5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto" />
+                <p className="text-xs text-slate-500">טוען אירועי יומן...</p>
+              </div>
+            ) : filteredEvents.length === 0 ? (
               <div className="p-8 text-center space-y-3">
-                <p className="text-sm text-slate-500">לא נמצאו פגישות תואמות לסינון הנוכחי.</p>
+                <p className="text-sm text-slate-500">אין נתונים להצגה כרגע — לא נמצאו פגישות תואמות.</p>
                 <button
                   type="button"
                   onClick={() => setShowScheduleModal(true)}
@@ -447,7 +459,7 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
-                {filteredEvents.map((ev) => {
+                {(Array.isArray(filteredEvents) ? filteredEvents : []).map((ev) => {
                   const dt = formatHebDateTime(ev.startIso);
                   const st = EVENT_STATUS_META[ev.status] || EVENT_STATUS_META.confirmed;
                   return (
@@ -642,7 +654,7 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  עבודה ({tasks.filter((t) => t.kind === 'work').length})
+                  עבודה ({safeTasks.filter((t) => t.kind === 'work').length})
                 </button>
                 <button
                   type="button"
@@ -653,7 +665,7 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  פרטיות ({tasks.filter((t) => t.kind === 'private').length})
+                  פרטיות ({safeTasks.filter((t) => t.kind === 'private').length})
                 </button>
               </div>
             </div>
@@ -792,64 +804,70 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
             </div>
 
             <div className="divide-y divide-slate-100 max-h-[420px] overflow-y-auto">
-              {filteredContacts.map((c) => {
-                const isHarel = c.phoneKey.endsWith('505227724');
-                const isTempMuted = c.mutedUntil > Date.now();
-                const st = STATUS_META[c.statusTag] || STATUS_META.open;
-                return (
-                  <div key={c.phoneKey} className="p-3.5 space-y-1.5 hover:bg-slate-50/70">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                        <UserCheck className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        <span className="text-xs font-bold text-slate-900 truncate">{c.name}</span>
-                        <span className="font-mono text-[11px] text-slate-500 tabular-nums" dir="ltr">
-                          {c.phone}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onJumpToChat({
-                            chatId: `${c.phoneKey}@c.us`,
-                            phoneKey: c.phoneKey,
-                            participantName: c.name,
-                          })
-                        }
-                        className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        פתח בקנבס
-                      </button>
-                    </div>
-
-                    <div className="flex items-center gap-2 text-[11px] text-slate-500 flex-wrap">
-                      <span className={`px-1.5 py-0.5 font-semibold border rounded ${st.cls}`}>
-                        {st.label}
-                      </span>
-                      <span>{c.contextScope === 'personal' ? 'הקשר אישי/משפחתי' : 'הקשר עסקי'}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono">{c.tier}</span>
-                      {isHarel && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-rose-700 font-semibold">חסימת ברזל להראל</span>
-                        </>
-                      )}
-                      {!isHarel && isTempMuted && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="inline-flex items-center gap-1 text-rose-700 font-semibold">
-                            <BellOff className="w-3 h-3" /> מושתק זמנית
+              {isLoading ? (
+                <div className="p-6 text-center text-xs text-slate-500">טוען נתוני אנשי קשר...</div>
+              ) : filteredContacts.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">אין נתונים להצגה כרגע.</div>
+              ) : (
+                (Array.isArray(filteredContacts) ? filteredContacts : []).map((c) => {
+                  const isHarel = c.phoneKey.endsWith('505227724');
+                  const isTempMuted = c.mutedUntil > Date.now();
+                  const st = STATUS_META[c.statusTag] || STATUS_META.open;
+                  return (
+                    <div key={c.phoneKey} className="p-3.5 space-y-1.5 hover:bg-slate-50/70">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                          <UserCheck className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span className="text-xs font-bold text-slate-900 truncate">{c.name}</span>
+                          <span className="font-mono text-[11px] text-slate-500 tabular-nums" dir="ltr">
+                            {c.phone}
                           </span>
-                        </>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onJumpToChat({
+                              chatId: `${c.phoneKey}@c.us`,
+                              phoneKey: c.phoneKey,
+                              participantName: c.name,
+                            })
+                          }
+                          className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          פתח בקנבס
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[11px] text-slate-500 flex-wrap">
+                        <span className={`px-1.5 py-0.5 font-semibold border rounded ${st.cls}`}>
+                          {st.label}
+                        </span>
+                        <span>{c.contextScope === 'personal' ? 'הקשר אישי/פרטי' : 'הקשר עסקי'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono">{c.tier}</span>
+                        {isHarel && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-rose-700 font-semibold">חסימת ברזל להראל</span>
+                          </>
+                        )}
+                        {!isHarel && isTempMuted && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1 text-rose-700 font-semibold">
+                              <BellOff className="w-3 h-3" /> מושתק זמנית
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      {c.memorySummary && (
+                        <p className="text-xs text-slate-600 line-clamp-2">{c.memorySummary}</p>
                       )}
                     </div>
-
-                    {c.memorySummary && (
-                      <p className="text-xs text-slate-600 line-clamp-2">{c.memorySummary}</p>
-                    )}
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </section>
         </div>
@@ -886,7 +904,7 @@ export const RamiCalendarAndOpsPanel: React.FC<RamiCalendarAndOpsPanelProps> = (
                   onChange={(e) => setMeetingContactKey(e.target.value)}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white text-slate-900"
                 >
-                  {contacts.map((c) => (
+                  {(Array.isArray(safeContacts) ? safeContacts : []).map((c) => (
                     <option key={c.phoneKey} value={c.phoneKey}>
                       {c.name} ({c.phone}) — {c.contextScope === 'personal' ? 'פרטי' : 'עסקי'}
                     </option>

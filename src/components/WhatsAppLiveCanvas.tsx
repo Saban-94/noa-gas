@@ -98,6 +98,7 @@ interface WhatsAppLiveCanvasProps {
   soundEnabled: boolean;
   localBridgeUrl: string;
   noaAutoReplyEnabled: boolean;
+  isLoading?: boolean;
   contactsMemory?: WhatsappContactMemory[];
   handoffs?: HandoffInquiry[];
   calendarEvents?: RamiCalendarEvent[];
@@ -297,6 +298,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
   soundEnabled,
   localBridgeUrl,
   noaAutoReplyEnabled,
+  isLoading = false,
   contactsMemory = [],
   handoffs = [],
   calendarEvents = [],
@@ -314,8 +316,22 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
   onSendMessage,
   onRecordTelemetry,
 }) => {
+  const safeChats = useMemo(() => (Array.isArray(chats) ? chats : []), [chats]);
+  const safeActiveTools = useMemo(() => (Array.isArray(activeTools) ? activeTools : []), [activeTools]);
+  const safeBehaviorRules = useMemo(() => (Array.isArray(behaviorRules) ? behaviorRules : []), [behaviorRules]);
+  const safeCatalog = useMemo(() => (Array.isArray(catalog) ? catalog : []), [catalog]);
+  const safeContactsMemory = useMemo(
+    () => (Array.isArray(contactsMemory) ? contactsMemory : []),
+    [contactsMemory]
+  );
+  const safeHandoffs = useMemo(() => (Array.isArray(handoffs) ? handoffs : []), [handoffs]);
+  const safeCalendarEvents = useMemo(
+    () => (Array.isArray(calendarEvents) ? calendarEvents : []),
+    [calendarEvents]
+  );
+
   const [selectedChatId, setSelectedChatId] = useState<string>(
-    chats[0]?.chatId || '972549644335@c.us'
+    safeChats[0]?.chatId || '972549644335@c.us'
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<ChatFilterMode>('all');
@@ -453,8 +469,8 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
     if (!focusedChatRequest) return;
     const targetPhoneKey = normalizePhoneKey(focusedChatRequest.phoneKey || focusedChatRequest.chatId);
     const matched =
-      chats.find((c) => c.chatId === focusedChatRequest.chatId) ||
-      chats.find((c) => normalizePhoneKey(c.phone) === targetPhoneKey);
+      safeChats.find((c) => c.chatId === focusedChatRequest.chatId) ||
+      safeChats.find((c) => normalizePhoneKey(c.phone) === targetPhoneKey);
 
     setFilterMode('all');
     setSearchQuery('');
@@ -470,19 +486,19 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
         participantName: focusedChatRequest.participantName,
       });
     }
-  }, [focusedChatRequest, chats]);
+  }, [focusedChatRequest, safeChats]);
 
   const contactsByPhoneKey = useMemo(() => {
     const map = new Map<string, WhatsappContactMemory>();
-    for (const c of contactsMemory) {
+    for (const c of safeContactsMemory) {
       map.set(normalizePhoneKey(c.phoneKey || c.phone), c);
     }
     return map;
-  }, [contactsMemory]);
+  }, [safeContactsMemory]);
 
   const selectedChat = useMemo(
-    () => chats.find((c) => c.chatId === selectedChatId) || chats[0],
-    [chats, selectedChatId]
+    () => safeChats.find((c) => c.chatId === selectedChatId) || safeChats[0],
+    [safeChats, selectedChatId]
   );
 
   const selectedPhoneKey = useMemo(
@@ -497,13 +513,30 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
   const selectedChatMeetings = useMemo(
     () =>
-      calendarEvents.filter(
+      safeCalendarEvents.filter(
         (ev) =>
           (selectedChat && ev.chatId === selectedChat.chatId) ||
           (selectedPhoneKey && normalizePhoneKey(ev.contactPhoneKey) === selectedPhoneKey)
       ),
-    [calendarEvents, selectedChat, selectedPhoneKey]
+    [safeCalendarEvents, selectedChat, selectedPhoneKey]
   );
+
+  const selectedChatSites = useMemo(() => {
+    const memSites = Array.isArray(selectedContactMemory?.sites) ? selectedContactMemory.sites : [];
+    const chatSites = Array.isArray(selectedChat?.sites) ? selectedChat.sites : [];
+    const combined = [...memSites, ...chatSites].filter(Boolean);
+    if (combined.length > 0) return Array.from(new Set(combined));
+    const single = selectedContactMemory?.activeSite || selectedChat?.activeSite;
+    return single ? [single] : [];
+  }, [selectedContactMemory, selectedChat]);
+
+  const selectedChatRecentTurns = useMemo(() => {
+    const memTurns = Array.isArray(selectedContactMemory?.recentTurns)
+      ? selectedContactMemory.recentTurns
+      : [];
+    const chatTurns = Array.isArray(selectedChat?.recentTurns) ? selectedChat.recentTurns : [];
+    return memTurns.length > 0 ? memTurns : chatTurns;
+  }, [selectedContactMemory, selectedChat]);
 
   // Sync inspector draft fields when switching active chat
   useEffect(() => {
@@ -518,7 +551,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
       mem?.statusTag ||
         (selectedChat.blocked
           ? 'muted'
-          : handoffs.some(
+          : safeHandoffs.some(
               (h) =>
                 normalizePhoneKey(h.contactPhoneKey) === selectedPhoneKey &&
                 h.status === 'handoff_to_rami'
@@ -529,34 +562,39 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
     setMemoryDraftSummary(mem?.memorySummary || selectedChat.notes || '');
     setMemoryDraftNotes(mem?.notes || '');
     setMemoryDraftSite(mem?.activeSite || selectedChat.activeSite || '');
-  }, [selectedChat, selectedContactMemory, selectedPhoneKey, handoffs]);
+  }, [selectedChat, selectedContactMemory, selectedPhoneKey, safeHandoffs]);
 
-  const currentMessages = useMemo(
-    () => (selectedChat ? messagesByChat[selectedChat.chatId] || [] : []),
-    [messagesByChat, selectedChat]
-  );
+  const currentMessages = useMemo(() => {
+    if (!selectedChat || !messagesByChat || typeof messagesByChat !== 'object') return [];
+    const raw = messagesByChat[selectedChat.chatId];
+    return Array.isArray(raw) ? raw : [];
+  }, [messagesByChat, selectedChat]);
 
   // Detect any brand-new incoming message across all chats to display live visual arrival alert
-  const totalMessagesCount = useMemo(
-    () => Object.values(messagesByChat).reduce((acc, list) => acc + list.length, 0),
-    [messagesByChat]
-  );
+  const totalMessagesCount = useMemo(() => {
+    if (!messagesByChat || typeof messagesByChat !== 'object') return 0;
+    return Object.values(messagesByChat).reduce(
+      (acc, list) => acc + (Array.isArray(list) ? list.length : 0),
+      0
+    );
+  }, [messagesByChat]);
 
   useEffect(() => {
     if (prevTotalMessagesRef.current === 0) {
       prevTotalMessagesRef.current = totalMessagesCount;
       return;
     }
-    if (totalMessagesCount > prevTotalMessagesRef.current) {
+    if (totalMessagesCount > prevTotalMessagesRef.current && messagesByChat && typeof messagesByChat === 'object') {
       let newest: { chatId: string; msg: FirebaseMessageRecord } | null = null;
-      for (const [cId, list] of Object.entries(messagesByChat)) {
+      for (const [cId, rawList] of Object.entries(messagesByChat)) {
+        const list = Array.isArray(rawList) ? rawList : [];
         const last = list[list.length - 1];
-        if (last && (!newest || last.meta.ts > newest.msg.meta.ts)) {
+        if (last && (!newest || (last.meta?.ts || 0) > (newest.msg.meta?.ts || 0))) {
           newest = { chatId: cId, msg: last };
         }
       }
-      if (newest && newest.msg.meta.role === 'customer') {
-        const targetChat = chats.find((c) => c.chatId === newest!.chatId);
+      if (newest && newest.msg.meta?.role === 'customer') {
+        const targetChat = safeChats.find((c) => c.chatId === newest!.chatId);
         setIncomingToast({
           chatId: newest.chatId,
           senderName: targetChat?.name || newest.msg.meta.sender,
@@ -566,21 +604,21 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
       }
     }
     prevTotalMessagesRef.current = totalMessagesCount;
-  }, [totalMessagesCount, messagesByChat, chats]);
+  }, [totalMessagesCount, messagesByChat, safeChats]);
 
   const filteredChats = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return chats.filter((chat) => {
+    return safeChats.filter((chat) => {
       const pKey = normalizePhoneKey(chat.phone || chat.chatId);
       const mem = contactsByPhoneKey.get(pKey);
       const isPersonal =
         mem?.contextScope === 'personal' ||
         chat.tier === 'PERSONAL_FRIENDS' ||
-        chat.phone.includes('508861080');
+        (chat.phone || '').includes('508861080');
       const hasOpenInquiry =
         mem?.statusTag === 'open' ||
         mem?.statusTag === 'handoff_to_rami' ||
-        handoffs.some(
+        safeHandoffs.some(
           (h) => normalizePhoneKey(h.contactPhoneKey) === pKey && h.status !== 'done'
         );
 
@@ -593,23 +631,24 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
       if (filterMode === 'private' && chat.chatType !== 'private') return false;
 
       if (!q) return true;
-      const msgsText = (messagesByChat[chat.chatId] || [])
-        .map((m) => m.text)
+      const rawChatMsgs = messagesByChat && typeof messagesByChat === 'object' ? messagesByChat[chat.chatId] : [];
+      const msgsText = (Array.isArray(rawChatMsgs) ? rawChatMsgs : [])
+        .map((m) => m.text || '')
         .join(' ')
         .toLowerCase();
       return (
-        chat.name.toLowerCase().includes(q) ||
-        chat.phone.toLowerCase().includes(q) ||
-        chat.lastMessageText.toLowerCase().includes(q) ||
+        (chat.name || '').toLowerCase().includes(q) ||
+        (chat.phone || '').toLowerCase().includes(q) ||
+        (chat.lastMessageText || '').toLowerCase().includes(q) ||
         (mem?.memorySummary || '').toLowerCase().includes(q) ||
         msgsText.includes(q)
       );
     });
-  }, [chats, filterMode, searchQuery, messagesByChat, contactsByPhoneKey, handoffs]);
+  }, [safeChats, filterMode, searchQuery, messagesByChat, contactsByPhoneKey, safeHandoffs]);
 
   const unreadTotal = useMemo(
-    () => chats.reduce((acc, c) => acc + (c.unreadCount || 0), 0),
-    [chats]
+    () => safeChats.reduce((acc, c) => acc + (c.unreadCount || 0), 0),
+    [safeChats]
   );
 
   const latestTrace = useMemo(() => {
@@ -964,11 +1003,13 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
   };
 
   const buildLocalFallbackReply = (chat: FirebaseChatRecord, text: string) => {
-    const matchedProd = catalog.find(
+    const matchedProd = safeCatalog.find(
       (c) =>
         text.includes(c.sku) ||
         c.name.includes(text) ||
-        c.keywords.some((kw) => text.toLowerCase().includes(kw.toLowerCase()))
+        (Array.isArray(c.keywords) ? c.keywords : []).some((kw) =>
+          text.toLowerCase().includes(kw.toLowerCase())
+        )
     );
     if (matchedProd) {
       return {
@@ -1079,7 +1120,11 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
     }
 
     try {
-      const chatMsgs = messagesByChat[targetChat.chatId] || [];
+      const rawTargetMsgs =
+        messagesByChat && typeof messagesByChat === 'object'
+          ? messagesByChat[targetChat.chatId]
+          : [];
+      const chatMsgs = Array.isArray(rawTargetMsgs) ? rawTargetMsgs : [];
       const simRes = await safeJsonFetch<{
         blocked?: boolean;
         blockReason?: string;
@@ -1110,13 +1155,13 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
             notes: targetChat.notes || '',
           },
           history: chatMsgs.slice(-8).map((m) => ({
-            role: m.meta.role === 'customer' ? 'user' : 'assistant',
+            role: m.meta?.role === 'customer' ? 'user' : 'assistant',
             text: m.text,
           })),
           systemPrompt,
-          activeTools,
-          behaviorRules,
-          catalogSample: catalog,
+          activeTools: safeActiveTools,
+          behaviorRules: safeBehaviorRules,
+          catalogSample: safeCatalog,
         }),
       }, 15000);
 
@@ -1162,8 +1207,8 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
             trace: {
               detectedTier: data.detectedTier || targetChat.tier,
               activeStage: blockCode,
-              toolsTriggered: data.toolsTriggered || [],
-              guardrailsChecked: data.guardrailsChecked || [],
+              toolsTriggered: Array.isArray(data.toolsTriggered) ? data.toolsTriggered : [],
+              guardrailsChecked: Array.isArray(data.guardrailsChecked) ? data.guardrailsChecked : [],
               latencyMs: data.latencyMs || 15,
               modelUsed: data.modelUsed || 'deterministic-guardrail',
               blocked: true,
@@ -1172,7 +1217,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
           });
         } else if (data.reply) {
           const replyText = data.reply;
-          const matchedCard = catalog.find(
+          const matchedCard = safeCatalog.find(
             (c) => c.sku === data.matchedSku || replyText.includes(c.sku)
           );
           await onSendMessage({
@@ -1186,8 +1231,8 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
               detectedTier: data.detectedTier || targetChat.tier,
               activeStage: data.activeStage || 'ACTIVE',
               recommendedTruck: data.recommendedTruck,
-              toolsTriggered: data.toolsTriggered || [],
-              guardrailsChecked: data.guardrailsChecked || [],
+              toolsTriggered: Array.isArray(data.toolsTriggered) ? data.toolsTriggered : [],
+              guardrailsChecked: Array.isArray(data.guardrailsChecked) ? data.guardrailsChecked : [],
               latencyMs: data.latencyMs || 420,
               modelUsed: data.modelUsed || 'gemini-4-hydrogen',
             },
@@ -1242,7 +1287,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
   const handleSimulateBackgroundArrival = async () => {
     if (isSending) return;
-    const otherChat = chats.find((c) => c.chatId !== selectedChat?.chatId) || chats[0];
+    const otherChat = safeChats.find((c) => c.chatId !== selectedChat?.chatId) || safeChats[0];
     if (!otherChat) return;
     setIsSending(true);
     const sampleIncoming =
@@ -1666,10 +1711,15 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-            {filteredChats.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500">לא נמצאו שיחות התואמות לסינון.</div>
+            {isLoading && safeChats.length === 0 ? (
+              <div className="p-6 text-center space-y-2">
+                <div className="w-5 h-5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto" />
+                <div className="text-xs text-slate-500">טוען שיחות WhatsApp...</div>
+              </div>
+            ) : filteredChats.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">אין נתונים להצגה כרגע — לא נמצאו שיחות תואמות.</div>
             ) : (
-              filteredChats.map((chat) => {
+              (Array.isArray(filteredChats) ? filteredChats : []).map((chat) => {
                 const isSelected = selectedChat?.chatId === chat.chatId;
                 const pKey = normalizePhoneKey(chat.phone || chat.chatId);
                 const mem = contactsByPhoneKey.get(pKey);
@@ -1883,12 +1933,23 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
               {/* Scrollable WhatsApp Canvas Stream (#EFEAE2 authentic warm light WhatsApp surface) */}
               <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3.5 bg-[#EFEAE2]">
-                {currentMessages.map((msg) => {
+                {currentMessages.length === 0 ? (
+                  <div className="bg-white/90 border border-slate-200 rounded-xl p-6 text-center text-xs text-slate-500">
+                    {isLoading ? 'טוען הודעות בשיחה...' : 'אין הודעות או נתונים להצגה כרגע בשיחה זו.'}
+                  </div>
+                ) : (
+                (Array.isArray(currentMessages) ? currentMessages : []).map((msg) => {
                   const isCustomer = msg.meta.role === 'customer';
                   const isSystem = msg.meta.role === 'system';
                   const isRami = msg.meta.role === 'rami';
                   const isNoa = msg.meta.role === 'noa';
                   const sourceTag = resolveBubbleSourceTag(msg, selectedChat);
+                  const msgToolsTriggered = Array.isArray(msg.trace?.toolsTriggered)
+                    ? msg.trace.toolsTriggered
+                    : [];
+                  const msgGuardrailsChecked = Array.isArray(msg.trace?.guardrailsChecked)
+                    ? msg.trace.guardrailsChecked
+                    : [];
                   const isTraceExpanded =
                     msg.id in expandedTraceIds
                       ? expandedTraceIds[msg.id]
@@ -1922,7 +1983,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                               <span className="inline-flex items-center gap-1.5">
                                 <Sparkles className="w-3.5 h-3.5 text-amber-600" />
                                 <span>
-                                  Brain Trace · {msg.trace.activeStage} ({msg.trace.toolsTriggered.length} כלים)
+                                  Brain Trace · {msg.trace.activeStage} ({msgToolsTriggered.length} כלים)
                                 </span>
                               </span>
                               {isTraceExpanded ? (
@@ -1934,7 +1995,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
                             {isTraceExpanded && (
                               <div className="mt-2 pt-2 border-t border-slate-100 space-y-1.5">
-                                {msg.trace.guardrailsChecked.map((g, i) => (
+                                {msgGuardrailsChecked.map((g, i) => (
                                   <div key={i} className="flex items-start gap-1.5 text-slate-700">
                                     <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
                                     <span>
@@ -1942,7 +2003,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                                     </span>
                                   </div>
                                 ))}
-                                {msg.trace.toolsTriggered.map((t, i) => (
+                                {msgToolsTriggered.map((t, i) => (
                                   <div key={i} className="bg-slate-50 border border-slate-200 rounded px-2 py-1 flex items-center justify-between gap-2">
                                     <span className="font-mono font-semibold text-blue-700" dir="ltr">
                                       {t.name}
@@ -2142,8 +2203,8 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                             <div className="flex items-center gap-1.5 min-w-0">
                               <Cpu className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                               <span className="font-semibold text-slate-800 truncate">
-                                Brain Trace · {msg.trace.toolsTriggered.length} כלים (
-                                {msg.trace.toolsTriggered.map((t) => t.name).join(', ') || 'ללא כלים'})
+                                Brain Trace · {msgToolsTriggered.length} כלים (
+                                {msgToolsTriggered.map((t) => t.name).join(', ') || 'ללא כלים'})
                               </span>
                             </div>
                             <div className="flex items-center gap-2 shrink-0 font-mono text-slate-500 tabular-nums">
@@ -2174,7 +2235,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                                 )}
                               </div>
 
-                              {msg.trace.toolsTriggered.map((t, idx) => (
+                              {msgToolsTriggered.map((t, idx) => (
                                 <div
                                   key={`${t.name}-${idx}`}
                                   className="p-2 bg-slate-50 border border-slate-200 rounded flex flex-col gap-0.5"
@@ -2196,7 +2257,8 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                       )}
                     </div>
                   );
-                })}
+                })
+                )}
                 <div ref={messagesEndRef} />
               </div>
 
@@ -2458,6 +2520,43 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                   </button>
                 </div>
 
+                {/* Customer Sites & Recent Turns (Safely Array-Guarded) */}
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                  <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 text-blue-600" />
+                    <span>אתרי לקוח ותורות אחרונים</span>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-slate-600">אתרי אספקה ({selectedChatSites.length}):</div>
+                    {selectedChatSites.length === 0 ? (
+                      <div className="text-[11px] text-slate-500">אין נתונים להצגה כרגע.</div>
+                    ) : (
+                      <ul className="space-y-1 text-[11px] text-slate-800">
+                        {(Array.isArray(selectedChatSites) ? selectedChatSites : []).map((site, idx) => (
+                          <li key={`${site}-${idx}`} className="px-2 py-1 bg-white border border-slate-200 rounded">
+                            {site}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                  {selectedChatRecentTurns.length > 0 && (
+                    <div className="space-y-1 pt-1 border-t border-slate-200/70">
+                      <div className="text-[11px] font-medium text-slate-600">
+                        תורות אחרונים ({selectedChatRecentTurns.length}):
+                      </div>
+                      {(Array.isArray(selectedChatRecentTurns) ? selectedChatRecentTurns : [])
+                        .slice(-3)
+                        .map((turn, idx) => (
+                          <div key={idx} className="p-1.5 bg-white border border-slate-200 rounded text-[11px] text-slate-700 truncate">
+                            <span className="font-semibold">{turn.role || 'הודעה'}: </span>
+                            <span>{turn.text || ''}</span>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+
                 {/* Linked Calendar Meetings & Quick Meeting Scheduler */}
                 <div className="p-3 bg-indigo-50/60 border border-indigo-200 rounded-lg space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
@@ -2478,11 +2577,11 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
                   {selectedChatMeetings.length === 0 ? (
                     <div className="text-[11px] text-indigo-800/80">
-                      אין פגישות מתוכננות המקושרות עדיין לשיחה זו.
+                      אין נתונים להצגה כרגע — אין פגישות מתוכננות המקושרות לשיחה זו.
                     </div>
                   ) : (
                     <div className="space-y-1.5">
-                      {selectedChatMeetings.map((ev) => (
+                      {(Array.isArray(selectedChatMeetings) ? selectedChatMeetings : []).map((ev) => (
                         <div
                           key={ev.id}
                           className="p-2 bg-white border border-indigo-200 rounded-md space-y-0.5 text-[11px]"
@@ -2554,7 +2653,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                     <div className="flex items-center justify-between">
                       <span className="text-slate-600">כללים מופעלים מהענן:</span>
                       <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                        {behaviorRules.filter((r) => r.enabled).length}/{behaviorRules.length}
+                        {safeBehaviorRules.filter((r) => r.enabled).length}/{safeBehaviorRules.length}
                       </span>
                     </div>
                   </div>
@@ -2578,14 +2677,14 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
                     <div className="space-y-2">
                       <div className="font-semibold text-slate-800">
-                        כלים שהופעלו ({latestTrace.toolsTriggered.length})
+                        כלים שהופעלו ({(Array.isArray(latestTrace.toolsTriggered) ? latestTrace.toolsTriggered : []).length})
                       </div>
-                      {latestTrace.toolsTriggered.length === 0 ? (
+                      {(Array.isArray(latestTrace.toolsTriggered) ? latestTrace.toolsTriggered : []).length === 0 ? (
                         <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-500">
                           אין הפעלת כלים בהודעה זו.
                         </div>
                       ) : (
-                        latestTrace.toolsTriggered.map((t, idx) => (
+                        (Array.isArray(latestTrace.toolsTriggered) ? latestTrace.toolsTriggered : []).map((t, idx) => (
                           <div
                             key={`${t.name}-${idx}`}
                             className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1 text-[11px]"
@@ -2602,10 +2701,10 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                       )}
                     </div>
 
-                    {latestTrace.guardrailsChecked.length > 0 && (
+                    {(Array.isArray(latestTrace.guardrailsChecked) ? latestTrace.guardrailsChecked : []).length > 0 && (
                       <div className="space-y-1.5">
                         <div className="font-semibold text-slate-800">אימות חוקי ברזל</div>
-                        {latestTrace.guardrailsChecked.map((g, i) => (
+                        {(Array.isArray(latestTrace.guardrailsChecked) ? latestTrace.guardrailsChecked : []).map((g, i) => (
                           <div
                             key={i}
                             className="p-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] flex items-start gap-2"

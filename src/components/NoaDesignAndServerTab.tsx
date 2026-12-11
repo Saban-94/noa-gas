@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { NoaLiveConfig, OperatorProfile } from '../types/studio';
 import { isApiAvailable, safeJsonFetch } from '../services/clientTransport';
+import { asArray, normalizeNoaLiveConfig } from '../utils/safeArrays';
 import { StudioCanvasImage } from './StudioCanvasImage';
 
 interface NoaDesignAndServerTabProps {
@@ -39,7 +40,7 @@ export const NoaDesignAndServerTab: React.FC<NoaDesignAndServerTabProps> = ({
   firestoreConnected,
   onSaveConfig,
 }) => {
-  const [draft, setDraft] = useState<NoaLiveConfig>(config);
+  const [draft, setDraft] = useState<NoaLiveConfig>(() => normalizeNoaLiveConfig(config));
   const [subTab, setSubTab] = useState<EditorSubSection>('menu_preview');
   const [previewAsKnownCustomer, setPreviewAsKnownCustomer] = useState(true);
   const [previewSelectedRoute, setPreviewSelectedRoute] = useState<string>('1');
@@ -54,8 +55,17 @@ export const NoaDesignAndServerTab: React.FC<NoaDesignAndServerTabProps> = ({
 
   // Sync draft when live config updates from Firestore externally
   React.useEffect(() => {
-    setDraft(config);
+    setDraft(normalizeNoaLiveConfig(config));
   }, [config]);
+
+  const safeRoutes = asArray(draft.menuConfig?.routes);
+  const safeRamiPhones = asArray(draft.routingConfig?.ramiPhones);
+  const safeHarelPhones = asArray(draft.routingConfig?.harelPhones);
+  const safeFriendsList = asArray(draft.routingConfig?.friendsList);
+  const safeChameleonRoles = asArray(draft.routingConfig?.chameleonRoles);
+  const safeMediaPool = asArray(draft.mediaPool);
+  const safeToolsConfig = asArray(draft.toolsConfig);
+  const safeServerTasks = asArray(draft.tasks);
 
   const canEdit = operator.canEditCloud;
 
@@ -154,14 +164,13 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
       : draft.menuConfig.greetingGuest,
     draft.menuConfig.subtitle,
     draft.menuConfig.separator,
-    ...draft.menuConfig.routes.map((r) => `${r.emoji} *${r.label}*`),
+    ...safeRoutes.map((r) => `${r.emoji} *${r.label}*`),
     draft.menuConfig.separator,
     draft.menuConfig.footer,
   ].join('\n');
 
   const selectedRouteObj =
-    draft.menuConfig.routes.find((r) => r.key === previewSelectedRoute) ||
-    draft.menuConfig.routes[0];
+    safeRoutes.find((r) => r.key === previewSelectedRoute) || safeRoutes[0];
 
   return (
     <div className="space-y-5">
@@ -410,7 +419,12 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
 
             <div className="space-y-3 pt-2 border-t border-slate-100">
               <div className="text-xs font-bold text-slate-800">מסלולי התפריט (1 / 2 / 3)</div>
-              {draft.menuConfig.routes.map((route, idx) => (
+              {safeRoutes.length === 0 ? (
+                <div className="p-4 text-center text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg">
+                  אין נתונים להצגה כרגע — לא הוגדרו מסלולי תפריט.
+                </div>
+              ) : (
+                safeRoutes.map((route, idx) => (
                 <div
                   key={route.key + idx}
                   className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs"
@@ -452,14 +466,15 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
                     rows={2}
                     value={route.autoReply}
                     onChange={(e) => {
-                      const routes = [...draft.menuConfig.routes];
+                      const routes = [...safeRoutes];
                       routes[idx] = { ...route, autoReply: e.target.value };
                       setDraft((p) => ({ ...p, menuConfig: { ...p.menuConfig, routes } }));
                     }}
                     className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded"
                   />
                 </div>
-              ))}
+                ))
+              )}
             </div>
           </section>
 
@@ -513,7 +528,7 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
             <div className="space-y-2 pt-1">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="text-[11px] font-semibold text-slate-600">בדוק תגובת מסלול:</span>
-                {draft.menuConfig.routes.map((r) => (
+                {safeRoutes.map((r) => (
                   <button
                     key={r.key}
                     type="button"
@@ -706,7 +721,7 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
               <input
                 type="text"
                 dir="ltr"
-                value={draft.routingConfig.ramiPhones.join(', ')}
+                value={safeRamiPhones.join(', ')}
                 onChange={(e) =>
                   setDraft((p) => ({
                     ...p,
@@ -728,7 +743,7 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
               <input
                 type="text"
                 dir="ltr"
-                value={draft.routingConfig.harelPhones.join(', ')}
+                value={safeHarelPhones.join(', ')}
                 onChange={(e) => {
                   const custom = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
                   const locked = Array.from(new Set(['972505227724', '0505227724', ...custom]));
@@ -755,7 +770,7 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
                       routingConfig: {
                         ...p.routingConfig,
                         friendsList: [
-                          ...p.routingConfig.friendsList,
+                          ...safeFriendsList,
                           { name: 'חבר חדש', phone: '9725' },
                         ],
                       },
@@ -766,76 +781,88 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
                   <Plus className="w-3 h-3" /> הוסף חבר
                 </button>
               </div>
-              {draft.routingConfig.friendsList.map((f, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={f.name}
-                    onChange={(e) => {
-                      const next = [...draft.routingConfig.friendsList];
-                      next[idx] = { ...f, name: e.target.value };
-                      setDraft((p) => ({ ...p, routingConfig: { ...p.routingConfig, friendsList: next } }));
-                    }}
-                    className="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-md"
-                  />
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={f.phone}
-                    onChange={(e) => {
-                      const next = [...draft.routingConfig.friendsList];
-                      next[idx] = { ...f, phone: e.target.value };
-                      setDraft((p) => ({ ...p, routingConfig: { ...p.routingConfig, friendsList: next } }));
-                    }}
-                    className="w-36 px-2.5 py-1.5 border border-slate-200 rounded-md font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = draft.routingConfig.friendsList.filter((_, i) => i !== idx);
-                      setDraft((p) => ({ ...p, routingConfig: { ...p.routingConfig, friendsList: next } }));
-                    }}
-                    className="p-1.5 text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+              {safeFriendsList.length === 0 ? (
+                <div className="p-3 text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-md">
+                  אין נתונים להצגה כרגע.
                 </div>
-              ))}
+              ) : (
+                safeFriendsList.map((f, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={f.name}
+                      onChange={(e) => {
+                        const next = [...safeFriendsList];
+                        next[idx] = { ...f, name: e.target.value };
+                        setDraft((p) => ({ ...p, routingConfig: { ...p.routingConfig, friendsList: next } }));
+                      }}
+                      className="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-md"
+                    />
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={f.phone}
+                      onChange={(e) => {
+                        const next = [...safeFriendsList];
+                        next[idx] = { ...f, phone: e.target.value };
+                        setDraft((p) => ({ ...p, routingConfig: { ...p.routingConfig, friendsList: next } }));
+                      }}
+                      className="w-36 px-2.5 py-1.5 border border-slate-200 rounded-md font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = safeFriendsList.filter((_, i) => i !== idx);
+                        setDraft((p) => ({ ...p, routingConfig: { ...p.routingConfig, friendsList: next } }));
+                      }}
+                      className="p-1.5 text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
 
             <div className="space-y-2.5">
               <div className="font-bold text-slate-900">תפקידי זיקית (Chameleon Roles)</div>
-              {draft.routingConfig.chameleonRoles.map((r, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={r.keyword}
-                    onChange={(e) => {
-                      const next = [...draft.routingConfig.chameleonRoles];
-                      next[idx] = { ...r, keyword: e.target.value };
-                      setDraft((p) => ({
-                        ...p,
-                        routingConfig: { ...p.routingConfig, chameleonRoles: next },
-                      }));
-                    }}
-                    className="w-36 px-2.5 py-1.5 border border-slate-200 rounded-md"
-                  />
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={r.tier}
-                    onChange={(e) => {
-                      const next = [...draft.routingConfig.chameleonRoles];
-                      next[idx] = { ...r, tier: e.target.value };
-                      setDraft((p) => ({
-                        ...p,
-                        routingConfig: { ...p.routingConfig, chameleonRoles: next },
-                      }));
-                    }}
-                    className="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-md font-mono"
-                  />
+              {safeChameleonRoles.length === 0 ? (
+                <div className="p-3 text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-md">
+                  אין נתונים להצגה כרגע.
                 </div>
-              ))}
+              ) : (
+                safeChameleonRoles.map((r, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={r.keyword}
+                      onChange={(e) => {
+                        const next = [...safeChameleonRoles];
+                        next[idx] = { ...r, keyword: e.target.value };
+                        setDraft((p) => ({
+                          ...p,
+                          routingConfig: { ...p.routingConfig, chameleonRoles: next },
+                        }));
+                      }}
+                      className="w-36 px-2.5 py-1.5 border border-slate-200 rounded-md"
+                    />
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={r.tier}
+                      onChange={(e) => {
+                        const next = [...safeChameleonRoles];
+                        next[idx] = { ...r, tier: e.target.value };
+                        setDraft((p) => ({
+                          ...p,
+                          routingConfig: { ...p.routingConfig, chameleonRoles: next },
+                        }));
+                      }}
+                      className="flex-1 px-2.5 py-1.5 border border-slate-200 rounded-md font-mono"
+                    />
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </section>
@@ -846,7 +873,7 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
         <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-bold text-slate-900">
-              מאגר מדיה פעיל ({draft.mediaPool.length} פריטים)
+              מאגר מדיה פעיל ({safeMediaPool.length} פריטים)
             </h3>
             <button
               type="button"
@@ -854,9 +881,9 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
                 setDraft((p) => ({
                   ...p,
                   mediaPool: [
-                    ...p.mediaPool,
+                    ...safeMediaPool,
                     {
-                      code: `CARD_${p.mediaPool.length + 1}`,
+                      code: `CARD_${safeMediaPool.length + 1}`,
                       eventType: 'PRODUCT_IMAGE',
                       url: '',
                       active: true,
@@ -871,71 +898,75 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            {draft.mediaPool.map((item, idx) => (
-              <div
-                key={item.code + idx}
-                className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/40 flex flex-col"
-              >
-                <StudioCanvasImage
-                  src={item.url}
-                  alt={item.code}
-                  assetKey={item.code}
-                  className="w-full h-32 object-cover"
-                />
-                <div className="p-3 space-y-2 text-xs flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <input
-                      type="text"
-                      dir="ltr"
-                      value={item.code}
-                      onChange={(e) => {
-                        const next = [...draft.mediaPool];
-                        next[idx] = { ...item, code: e.target.value };
-                        setDraft((p) => ({ ...p, mediaPool: next }));
-                      }}
-                      className="font-mono font-bold text-slate-900 bg-white border border-slate-200 rounded px-2 py-1 w-36"
-                    />
-                    <label className="flex items-center gap-1 font-semibold cursor-pointer">
+          {safeMediaPool.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">אין נתונים להצגה כרגע.</div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {safeMediaPool.map((item, idx) => (
+                <div
+                  key={item.code + idx}
+                  className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/40 flex flex-col"
+                >
+                  <StudioCanvasImage
+                    src={item.url}
+                    alt={item.code}
+                    assetKey={item.code}
+                    className="w-full h-32 object-cover"
+                  />
+                  <div className="p-3 space-y-2 text-xs flex-1">
+                    <div className="flex items-center justify-between gap-2">
                       <input
-                        type="checkbox"
-                        checked={item.active}
+                        type="text"
+                        dir="ltr"
+                        value={item.code}
                         onChange={(e) => {
-                          const next = [...draft.mediaPool];
-                          next[idx] = { ...item, active: e.target.checked };
+                          const next = [...safeMediaPool];
+                          next[idx] = { ...item, code: e.target.value };
                           setDraft((p) => ({ ...p, mediaPool: next }));
                         }}
+                        className="font-mono font-bold text-slate-900 bg-white border border-slate-200 rounded px-2 py-1 w-36"
                       />
-                      <span>פעיל</span>
-                    </label>
+                      <label className="flex items-center gap-1 font-semibold cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={item.active}
+                          onChange={(e) => {
+                            const next = [...safeMediaPool];
+                            next[idx] = { ...item, active: e.target.checked };
+                            setDraft((p) => ({ ...p, mediaPool: next }));
+                          }}
+                        />
+                        <span>פעיל</span>
+                      </label>
+                    </div>
+                    <input
+                      type="url"
+                      dir="ltr"
+                      value={item.url}
+                      placeholder="https://..."
+                      onChange={(e) => {
+                        const next = [...safeMediaPool];
+                        next[idx] = { ...item, url: e.target.value };
+                        setDraft((p) => ({ ...p, mediaPool: next }));
+                      }}
+                      className="w-full px-2 py-1 bg-white border border-slate-200 rounded font-mono text-[11px]"
+                    />
+                    <input
+                      type="text"
+                      value={item.triggers}
+                      placeholder="מילות הפעלה..."
+                      onChange={(e) => {
+                        const next = [...safeMediaPool];
+                        next[idx] = { ...item, triggers: e.target.value };
+                        setDraft((p) => ({ ...p, mediaPool: next }));
+                      }}
+                      className="w-full px-2 py-1 bg-white border border-slate-200 rounded text-[11px]"
+                    />
                   </div>
-                  <input
-                    type="url"
-                    dir="ltr"
-                    value={item.url}
-                    placeholder="https://..."
-                    onChange={(e) => {
-                      const next = [...draft.mediaPool];
-                      next[idx] = { ...item, url: e.target.value };
-                      setDraft((p) => ({ ...p, mediaPool: next }));
-                    }}
-                    className="w-full px-2 py-1 bg-white border border-slate-200 rounded font-mono text-[11px]"
-                  />
-                  <input
-                    type="text"
-                    value={item.triggers}
-                    placeholder="מילות הפעלה..."
-                    onChange={(e) => {
-                      const next = [...draft.mediaPool];
-                      next[idx] = { ...item, triggers: e.target.value };
-                      setDraft((p) => ({ ...p, mediaPool: next }));
-                    }}
-                    className="w-full px-2 py-1 bg-white border border-slate-200 rounded text-[11px]"
-                  />
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -946,50 +977,54 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
             <div className="px-4 py-3.5 border-b border-slate-200">
               <h3 className="text-sm font-bold text-slate-900">הרשאות כלי AI (לקוח מול מנהל)</h3>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-right text-xs">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                  <tr>
-                    <th className="py-2.5 px-4 font-semibold">כלי</th>
-                    <th className="py-2.5 px-4 font-semibold">תיאור</th>
-                    <th className="py-2.5 px-3 font-semibold text-center">לקוח</th>
-                    <th className="py-2.5 px-3 font-semibold text-center">ראמי / מנהל</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {draft.toolsConfig.map((t, idx) => (
-                    <tr key={t.name} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-4 font-mono font-semibold text-slate-900" dir="ltr">
-                        {t.name}
-                      </td>
-                      <td className="py-2.5 px-4 text-slate-600">{t.description}</td>
-                      <td className="py-2.5 px-3 text-center">
-                        <input
-                          type="checkbox"
-                          checked={t.customerEnabled}
-                          onChange={(e) => {
-                            const next = [...draft.toolsConfig];
-                            next[idx] = { ...t, customerEnabled: e.target.checked };
-                            setDraft((p) => ({ ...p, toolsConfig: next }));
-                          }}
-                        />
-                      </td>
-                      <td className="py-2.5 px-3 text-center">
-                        <input
-                          type="checkbox"
-                          checked={t.ownerEnabled}
-                          onChange={(e) => {
-                            const next = [...draft.toolsConfig];
-                            next[idx] = { ...t, ownerEnabled: e.target.checked };
-                            setDraft((p) => ({ ...p, toolsConfig: next }));
-                          }}
-                        />
-                      </td>
+            {safeToolsConfig.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">אין נתונים להצגה כרגע.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="py-2.5 px-4 font-semibold">כלי</th>
+                      <th className="py-2.5 px-4 font-semibold">תיאור</th>
+                      <th className="py-2.5 px-3 font-semibold text-center">לקוח</th>
+                      <th className="py-2.5 px-3 font-semibold text-center">ראמי / מנהל</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {safeToolsConfig.map((t, idx) => (
+                      <tr key={t.name} className="hover:bg-slate-50">
+                        <td className="py-2.5 px-4 font-mono font-semibold text-slate-900" dir="ltr">
+                          {t.name}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-600">{t.description}</td>
+                        <td className="py-2.5 px-3 text-center">
+                          <input
+                            type="checkbox"
+                            checked={t.customerEnabled}
+                            onChange={(e) => {
+                              const next = [...safeToolsConfig];
+                              next[idx] = { ...t, customerEnabled: e.target.checked };
+                              setDraft((p) => ({ ...p, toolsConfig: next }));
+                            }}
+                          />
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          <input
+                            type="checkbox"
+                            checked={t.ownerEnabled}
+                            onChange={(e) => {
+                              const next = [...safeToolsConfig];
+                              next[idx] = { ...t, ownerEnabled: e.target.checked };
+                              setDraft((p) => ({ ...p, toolsConfig: next }));
+                            }}
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
 
           <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
@@ -1001,7 +1036,7 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
                   setDraft((p) => ({
                     ...p,
                     tasks: [
-                      ...p.tasks,
+                      ...safeServerTasks,
                       {
                         id: `srv_task_${Date.now()}`,
                         kind: 'work',
@@ -1020,70 +1055,74 @@ NOA_SERVER_SECRET=<הגדר_סוד_זהה_ב-Vercel_ובשרת_המקומי>`;
                 <Plus className="w-3 h-3" /> הוסף
               </button>
             </div>
-            <div className="space-y-2.5">
-              {draft.tasks.map((task, idx) => (
-                <div key={task.id} className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={task.kind}
-                      onChange={(e) => {
-                        const next = [...draft.tasks];
-                        next[idx] = { ...task, kind: e.target.value === 'private' ? 'private' : 'work' };
-                        setDraft((p) => ({ ...p, tasks: next }));
-                      }}
-                      className="px-2 py-1 bg-white border border-slate-200 rounded font-semibold"
-                    >
-                      <option value="work">עבודה</option>
-                      <option value="private">פרטי</option>
-                    </select>
-                    <input
-                      type="text"
-                      value={task.title}
-                      onChange={(e) => {
-                        const next = [...draft.tasks];
-                        next[idx] = { ...task, title: e.target.value };
-                        setDraft((p) => ({ ...p, tasks: next }));
-                      }}
-                      className="flex-1 px-2 py-1 bg-white border border-slate-200 rounded"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDraft((p) => ({
-                          ...p,
-                          tasks: p.tasks.filter((_, i) => i !== idx),
-                        }))
-                      }
-                      className="p-1 text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+            {safeServerTasks.length === 0 ? (
+              <div className="p-4 text-center text-xs text-slate-500">אין נתונים להצגה כרגע.</div>
+            ) : (
+              <div className="space-y-2.5">
+                {safeServerTasks.map((task, idx) => (
+                  <div key={task.id} className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={task.kind}
+                        onChange={(e) => {
+                          const next = [...safeServerTasks];
+                          next[idx] = { ...task, kind: e.target.value === 'private' ? 'private' : 'work' };
+                          setDraft((p) => ({ ...p, tasks: next }));
+                        }}
+                        className="px-2 py-1 bg-white border border-slate-200 rounded font-semibold"
+                      >
+                        <option value="work">עבודה</option>
+                        <option value="private">פרטי</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={task.title}
+                        onChange={(e) => {
+                          const next = [...safeServerTasks];
+                          next[idx] = { ...task, title: e.target.value };
+                          setDraft((p) => ({ ...p, tasks: next }));
+                        }}
+                        className="flex-1 px-2 py-1 bg-white border border-slate-200 rounded"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((p) => ({
+                            ...p,
+                            tasks: safeServerTasks.filter((_, i) => i !== idx),
+                          }))
+                        }
+                        className="p-1 text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="time"
+                        value={task.dueTime}
+                        onChange={(e) => {
+                          const next = [...safeServerTasks];
+                          next[idx] = { ...task, dueTime: e.target.value };
+                          setDraft((p) => ({ ...p, tasks: next }));
+                        }}
+                        className="px-2 py-1 bg-white border border-slate-200 rounded font-mono tabular-nums"
+                      />
+                      <input
+                        type="text"
+                        value={task.place}
+                        onChange={(e) => {
+                          const next = [...safeServerTasks];
+                          next[idx] = { ...task, place: e.target.value };
+                          setDraft((p) => ({ ...p, tasks: next }));
+                        }}
+                        className="px-2 py-1 bg-white border border-slate-200 rounded"
+                      />
+                    </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="time"
-                      value={task.dueTime}
-                      onChange={(e) => {
-                        const next = [...draft.tasks];
-                        next[idx] = { ...task, dueTime: e.target.value };
-                        setDraft((p) => ({ ...p, tasks: next }));
-                      }}
-                      className="px-2 py-1 bg-white border border-slate-200 rounded font-mono tabular-nums"
-                    />
-                    <input
-                      type="text"
-                      value={task.place}
-                      onChange={(e) => {
-                        const next = [...draft.tasks];
-                        next[idx] = { ...task, place: e.target.value };
-                        setDraft((p) => ({ ...p, tasks: next }));
-                      }}
-                      className="px-2 py-1 bg-white border border-slate-200 rounded"
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </section>
         </div>
       )}

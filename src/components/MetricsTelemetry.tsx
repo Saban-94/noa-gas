@@ -64,26 +64,35 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
 }) => {
   const [catalogSearch, setCatalogSearch] = useState('');
 
-  const duplicateCount = geminiMetrics.filter((k) => k.isDuplicate).length;
-  const uniqueKeysCount = geminiMetrics.length - duplicateCount;
+  const safeEndpoints = Array.isArray(endpoints) ? endpoints : [];
+  const safeGeminiMetrics = Array.isArray(geminiMetrics) ? geminiMetrics : [];
+  const safeGasActions = Array.isArray(gasActions) ? gasActions : [];
+  const safeCatalog = Array.isArray(catalog) ? catalog : [];
+  const safeTrucks = Array.isArray(trucks) ? trucks : [];
 
-  const filteredCatalog = catalog.filter((item) => {
+  const duplicateCount = safeGeminiMetrics.filter((k) => k.isDuplicate).length;
+  const uniqueKeysCount = safeGeminiMetrics.length - duplicateCount;
+
+  const filteredCatalog = safeCatalog.filter((item) => {
     const q = catalogSearch.trim().toLowerCase();
     if (!q) return true;
-    return [item.sku, item.name, item.category, ...item.keywords]
+    const kw = Array.isArray(item.keywords) ? item.keywords : [];
+    return [item.sku, item.name, item.category, ...kw]
       .join(' ')
       .toLowerCase()
       .includes(q);
   });
 
   const slangCoverage = Math.round(
-    (catalog.filter((c) => c.keywords.length > 0).length / Math.max(1, catalog.length)) * 100
+    (safeCatalog.filter((c) => Array.isArray(c.keywords) && c.keywords.length > 0).length /
+      Math.max(1, safeCatalog.length)) *
+      100
   );
   const imageCoverage = Math.round(
-    (catalog.filter((c) => Boolean(c.imageUrl)).length / Math.max(1, catalog.length)) * 100
+    (safeCatalog.filter((c) => Boolean(c.imageUrl)).length / Math.max(1, safeCatalog.length)) * 100
   );
   const youtubeCoverage = Math.round(
-    (catalog.filter((c) => Boolean(c.youtubeUrl)).length / Math.max(1, catalog.length)) * 100
+    (safeCatalog.filter((c) => Boolean(c.youtubeUrl)).length / Math.max(1, safeCatalog.length)) * 100
   );
 
   return (
@@ -114,8 +123,13 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
           </button>
         </div>
 
+        {safeEndpoints.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg">
+            אין נתונים להצגה כרגע
+          </div>
+        ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 tabular-nums">
-          {endpoints.map((ep) => (
+          {safeEndpoints.map((ep) => (
             <div
               key={ep.id}
               className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5 text-xs"
@@ -153,6 +167,7 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
             </div>
           ))}
         </div>
+        )}
       </section>
 
       {/* 1. Gemini API Keys Monitor */}
@@ -166,7 +181,7 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
               </h2>
             </div>
             <p className="text-xs text-slate-500 tabular-nums">
-              מפתחות מוגדרים ב-.env: {geminiMetrics.length} · מפתחות ייחודיים: {uniqueKeysCount} · כפילויות:{' '}
+              מפתחות מוגדרים ב-.env: {safeGeminiMetrics.length} · מפתחות ייחודיים: {uniqueKeysCount} · כפילויות:{' '}
               <span className={duplicateCount > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700 font-medium'}>
                 {duplicateCount}
               </span>
@@ -206,7 +221,14 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 tabular-nums">
-              {geminiMetrics.map((k) => (
+              {safeGeminiMetrics.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-6 text-center text-xs text-slate-500">
+                    אין נתונים להצגה כרגע
+                  </td>
+                </tr>
+              ) : (
+                safeGeminiMetrics.map((k) => (
                 <tr key={k.index} className="hover:bg-slate-50">
                   <td className="py-3 px-3 font-medium text-slate-900">{k.label}</td>
                   <td className="py-3 px-3 font-mono text-slate-700" dir="ltr">
@@ -267,7 +289,8 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
                     </div>
                   </td>
                 </tr>
-              ))}
+                ))
+              )}
             </tbody>
           </table>
         </div>
@@ -312,7 +335,14 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 tabular-nums">
-                {gasActions.map((act) => (
+                {safeGasActions.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-6 text-center text-xs text-slate-500">
+                      אין נתונים להצגה כרגע
+                    </td>
+                  </tr>
+                ) : (
+                  safeGasActions.map((act) => (
                   <tr key={act.action} className="hover:bg-slate-50">
                     <td className="py-2.5 px-2.5 font-mono font-semibold text-slate-900" dir="ltr">
                       {act.action}
@@ -350,7 +380,8 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
                       )}
                     </td>
                   </tr>
-                ))}
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -366,37 +397,43 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
                   איתוראן (getIturanPto) ומפרט משאיות
                 </h2>
               </div>
-              <span className="text-xs text-slate-500 tabular-nums">{trucks.length} משאיות פעילות</span>
+              <span className="text-xs text-slate-500 tabular-nums">{safeTrucks.length} משאיות פעילות</span>
             </div>
 
             <div className="space-y-3">
-              {trucks.map((truck) => (
-                <div
-                  key={truck.id}
-                  className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2 text-xs"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-900">
-                      {truck.driver} · {truck.vehicleName}
-                    </span>
-                    <span className="font-mono font-semibold text-slate-700 tabular-nums">
-                      {truck.plate}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-2 text-slate-600 tabular-nums">
-                    <span>משקל כולל: {truck.gvwKg.toLocaleString()} ק״ג</span>
-                    <span>·</span>
-                    <span>מגבלת בטיחות: {truck.safetyLimitKg.toLocaleString()} ק״ג</span>
-                    <span>·</span>
-                    <span className={truck.ptoActive ? 'text-emerald-700 font-medium' : 'text-slate-600'}>
-                      PTO מנוף: {truck.ptoActive ? 'פעיל' : 'כבוי'}
-                    </span>
-                  </div>
-                  <div className="text-slate-700">
-                    עצירה אחרונה ({truck.lastEventTime}): {truck.lastLocation}
-                  </div>
+              {safeTrucks.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg">
+                  אין נתונים להצגה כרגע
                 </div>
-              ))}
+              ) : (
+                safeTrucks.map((truck) => (
+                  <div
+                    key={truck.id}
+                    className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2 text-xs"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-900">
+                        {truck.driver} · {truck.vehicleName}
+                      </span>
+                      <span className="font-mono font-semibold text-slate-700 tabular-nums">
+                        {truck.plate}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-2 text-slate-600 tabular-nums">
+                      <span>משקל כולל: {truck.gvwKg.toLocaleString()} ק״ג</span>
+                      <span>·</span>
+                      <span>מגבלת בטיחות: {truck.safetyLimitKg.toLocaleString()} ק״ג</span>
+                      <span>·</span>
+                      <span className={truck.ptoActive ? 'text-emerald-700 font-medium' : 'text-slate-600'}>
+                        PTO מנוף: {truck.ptoActive ? 'פעיל' : 'כבוי'}
+                      </span>
+                    </div>
+                    <div className="text-slate-700">
+                      עצירה אחרונה ({truck.lastEventTime}): {truck.lastLocation}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </section>
 
@@ -442,7 +479,7 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
               מילון_לוגסטי (getCatalog) — כיסוי ידע, מילות סלנג ומדיה
             </h2>
             <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 tabular-nums">
-              <span>פריטים טעונים: {catalog.length}</span>
+              <span>פריטים טעונים: {safeCatalog.length}</span>
               <span>·</span>
               <span>כיסוי מילות מפתח וסלנג AI: {slangCoverage}%</span>
               <span>·</span>
@@ -477,31 +514,39 @@ export const MetricsTelemetry: React.FC<MetricsTelemetryProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 tabular-nums">
-              {filteredCatalog.map((item) => (
-                <tr key={item.sku} className="hover:bg-slate-50">
-                  <td className="py-2.5 px-3 font-mono font-semibold text-slate-900">{item.sku}</td>
-                  <td className="py-2.5 px-3 font-medium text-slate-900">{item.name}</td>
-                  <td className="py-2.5 px-3 text-slate-600">
-                    {item.unit} · {item.pkg}
-                  </td>
-                  <td className="py-2.5 px-3 font-mono text-slate-700">{item.weightTon}</td>
-                  <td className="py-2.5 px-3 text-slate-600 max-w-xs truncate">
-                    {item.keywords.join(', ')}
-                  </td>
-                  <td className="py-2.5 px-3">
-                    <div className="flex items-center gap-3 text-slate-600">
-                      <span className={`inline-flex items-center gap-1 ${item.imageUrl ? 'text-emerald-700' : 'text-slate-400'}`}>
-                        <ImageIcon className="w-3.5 h-3.5" />
-                        <span>{item.imageUrl ? 'תמונה' : 'ללא'}</span>
-                      </span>
-                      <span className={`inline-flex items-center gap-1 ${item.youtubeUrl ? 'text-red-600' : 'text-slate-400'}`}>
-                        <Youtube className="w-3.5 h-3.5" />
-                        <span>{item.youtubeUrl ? 'סרטון' : 'ללא'}</span>
-                      </span>
-                    </div>
+              {filteredCatalog.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-6 text-center text-xs text-slate-500">
+                    אין נתונים להצגה כרגע
                   </td>
                 </tr>
-              ))}
+              ) : (
+                filteredCatalog.map((item) => (
+                  <tr key={item.sku} className="hover:bg-slate-50">
+                    <td className="py-2.5 px-3 font-mono font-semibold text-slate-900">{item.sku}</td>
+                    <td className="py-2.5 px-3 font-medium text-slate-900">{item.name}</td>
+                    <td className="py-2.5 px-3 text-slate-600">
+                      {item.unit} · {item.pkg}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-slate-700">{item.weightTon}</td>
+                    <td className="py-2.5 px-3 text-slate-600 max-w-xs truncate">
+                      {(Array.isArray(item.keywords) ? item.keywords : []).join(', ')}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="flex items-center gap-3 text-slate-600">
+                        <span className={`inline-flex items-center gap-1 ${item.imageUrl ? 'text-emerald-700' : 'text-slate-400'}`}>
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          <span>{item.imageUrl ? 'תמונה' : 'ללא'}</span>
+                        </span>
+                        <span className={`inline-flex items-center gap-1 ${item.youtubeUrl ? 'text-red-600' : 'text-slate-400'}`}>
+                          <Youtube className="w-3.5 h-3.5" />
+                          <span>{item.youtubeUrl ? 'סרטון' : 'ללא'}</span>
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
