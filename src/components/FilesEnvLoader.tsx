@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { isApiAvailable } from '../services/clientTransport';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -80,21 +81,59 @@ export const FilesEnvLoader: React.FC<FilesEnvLoaderProps> = ({
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <a
-                  href="/api/skill-download"
+                  href="/skills/noa-gas-architect/SKILL.md"
                   download="noa-gas-architect-SKILL.md"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
                 >
                   <Download className="w-3.5 h-3.5 text-blue-600" />
                   <span>הורד קובץ Skill (.md)</span>
                 </a>
-                <a
-                  href="/api/env-clean-download"
-                  download=".env"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>הורד .env נקי מכפילויות</span>
-                </a>
+                {isApiAvailable() ? (
+                  <a
+                    href="/api/env-clean-download"
+                    download=".env"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>הורד .env נקי מכפילויות</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const uniqueKeys = Array.from(new Set(env.geminiKeys.map((k) => k.trim()).filter(Boolean)));
+                      const lines = [
+                        '# Noa AI Server .env — נוצר מהדפדפן',
+                        `BRIDGE_PORT=${env.bridgePort || '3001'}`,
+                        `GAS_EXEC_URL=${env.gasExecUrl}`,
+                        `HUB_URL=${env.hubUrl}`,
+                        `APPS_SCRIPT_URL=${env.workerProxyUrl}`,
+                        `FIREBASE_RTDB_URL=${env.firebaseRtdbUrl}`,
+                        `UNIFIED_SPREADSHEET_ID=${env.unifiedSpreadsheetId}`,
+                        `DISPATCH_GROUP_ID=${env.dispatchGroupId}`,
+                        `OWNER_PHONE=${env.ownerPhone}`,
+                        `RAMI_PHONES=${env.ramiPhones}`,
+                        `HAREL_PHONES=${env.harelPhones}`,
+                        `CHAMELEON_PHONES=${env.chameleonPhones}`,
+                        `AGENT_HOURS=${env.agentHours}`,
+                        `GEMINI_API_KEY=${uniqueKeys.join(',')}`,
+                      ].join('\n');
+                      const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = '.env';
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>הורד .env נקי מכפילויות</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onNavigateToCanvas}

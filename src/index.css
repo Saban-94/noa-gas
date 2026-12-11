@@ -2,7 +2,7 @@
 
 @layer base {
   :root {
-    --font-sans: 'Heebo', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'Heebo', 'Rubik', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   }
 

@@ -1,14 +1,17 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Calendar,
   Check,
   CloudCog,
   Copy,
   Download,
   FolderSync,
+  LayoutTemplate,
   MessageSquare,
   Radio,
   ShieldCheck,
+  Sliders,
 } from 'lucide-react';
 import {
   DEFAULT_ENV_CONFIG,
@@ -30,6 +33,7 @@ import type {
   GeminiKeyMetric,
   IturanTruck,
   LiveConnectionEndpoint,
+  MenuDesignConfig,
   OperatorRole,
   ParallelInterventionRule,
   ParsedEnvConfig,
@@ -45,12 +49,42 @@ import { autoRepairServerCode } from './utils/autoRepairEngine';
 import { validateJavaScriptSyntax } from './utils/syntaxValidator';
 import { analyzeUploadedFile } from './utils/fileAnalyzer';
 import { useFirebaseRealtimeLayer } from './services/firebaseRealtimeLayer';
-import { WhatsAppLiveCanvas } from './components/WhatsAppLiveCanvas';
+import {
+  normalizePhoneKey,
+  useWorkspaceLiveSync,
+} from './services/firestoreWorkspaceSync';
+import {
+  ensureApiAvailability,
+  isApiAvailable,
+  probeGasDirect,
+  runDirectBrowserEndpointSweep,
+  safeJsonFetch,
+} from './services/clientTransport';
+import {
+  WhatsAppLiveCanvas,
+  type FocusedChatJumpRequest,
+} from './components/WhatsAppLiveCanvas';
+import { RamiCalendarAndOpsPanel } from './components/RamiCalendarAndOpsPanel';
+import { NoaDesignAndServerTab } from './components/NoaDesignAndServerTab';
+import { GoogleAuthBanner } from './components/GoogleAuthBanner';
+import { MenuDesignerCanvas } from './components/MenuDesignerCanvas';
 import { CloudEditorAndToolsStudio } from './components/CloudEditorAndToolsStudio';
+import type { LiveToolTestResult } from './components/DynamicToolsStudio';
 import { AdminCommandDashboard } from './components/AdminCommandDashboard';
 import { FilesEnvLoader } from './components/FilesEnvLoader';
+import {
+  mediaAssetToProductCard,
+  STUDIO_MEDIA_ITEMS,
+  type StudioMediaAsset,
+} from './utils/mediaStudio';
+import { DEFAULT_MENU_DESIGN } from './utils/menuDesigner';
+import {
+  extractToolsFromServerCode,
+  patchToolsIntoServerCode,
+} from './utils/serverToolPatcher';
 
 const STORAGE_KEY = 'noa_studio_architect_state_v2';
+const MENU_DESIGN_STORAGE_KEY = 'noa_studio_menu_design_v1';
 
 const INITIAL_REPORTS: FileDiagnosticReport[] = [
   {
@@ -130,6 +164,16 @@ export function App() {
   });
 
   const realtime = useFirebaseRealtimeLayer(operator, soundEnabled, env.firebaseRtdbUrl);
+  const workspaceSync = useWorkspaceLiveSync(operator.phone);
+  const [focusedChatRequest, setFocusedChatRequest] = useState<FocusedChatJumpRequest | null>(null);
+
+  const handleJumpToChatFromCalendar = useCallback(
+    (req: Omit<FocusedChatJumpRequest, 'nonce'>) => {
+      setFocusedChatRequest({ ...req, nonce: Date.now() });
+      setActiveTab('whatsapp');
+    },
+    []
+  );
 
   const [tools, setTools] = useState<ServerToolDef[]>(INITIAL_TOOLS);
   const [behaviorRules, setBehaviorRules] = useState<BehaviorRuleDef[]>(INITIAL_BEHAVIOR_RULES);
@@ -138,6 +182,36 @@ export function App() {
   const [noaAutoReplyEnabled, setNoaAutoReplyEnabled] = useState<boolean>(true);
   const [defaultParallelRule, setDefaultParallelRule] =
     useState<ParallelInterventionRule>('silent_when_rami_writes');
+
+  const [menuDesign, setMenuDesign] = useState<MenuDesignConfig>(() => {
+    try {
+      const saved = localStorage.getItem(MENU_DESIGN_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed.menuDesign) return { ...DEFAULT_MENU_DESIGN, ...parsed.menuDesign };
+      }
+    } catch {}
+    return DEFAULT_MENU_DESIGN;
+  });
+
+  const [mediaAssets, setMediaAssets] = useState<StudioMediaAsset[]>(() => {
+    try {
+      const saved = localStorage.getItem(MENU_DESIGN_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed.mediaAssets) && parsed.mediaAssets.length > 0) {
+          return parsed.mediaAssets;
+        }
+      }
+    } catch {}
+    return STUDIO_MEDIA_ITEMS;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MENU_DESIGN_STORAGE_KEY, JSON.stringify({ menuDesign, mediaAssets }));
+    } catch {}
+  }, [menuDesign, mediaAssets]);
 
   // Keep editable cloud studio draft synchronized whenever server cloudConfig updates (including Rollback / initial sync)
   useEffect(() => {
@@ -160,6 +234,9 @@ export function App() {
       }
       if (realtime.cloudConfig.defaultParallelRule) {
         setDefaultParallelRule(realtime.cloudConfig.defaultParallelRule);
+      }
+      if (realtime.cloudConfig.menuDesign) {
+        setMenuDesign((prev) => ({ ...prev, ...realtime.cloudConfig!.menuDesign }));
       }
     }
   }, [realtime.cloudConfig]);
@@ -258,31 +335,59 @@ export function App() {
     if (mappedRows.length > 0) setCatalog(mappedRows);
   }, []);
 
+  const simRequestsCountRef = useRef(0);
+  simRequestsCountRef.current = simRequestsCount;
+  const envRef = useRef(env);
+  envRef.current = env;
+  const gasActionsRef = useRef(gasActions);
+  gasActionsRef.current = gasActions;
+  const didInitialConnectRef = useRef(false);
+
+  const runDirectFallbackSweep = useCallback(async () => {
+    const sweep = await runDirectBrowserEndpointSweep(envRef.current, gasActionsRef.current);
+    setEndpoints(sweep.endpoints);
+    setGasActions((prev) =>
+      prev.map((act) => {
+        const found = sweep.gasUpdates.find((g) => g.action === act.action);
+        if (!found) return act;
+        if (found.action === 'getCatalog' && found.ok && Array.isArray(found.rows)) {
+          mapCatalogRows(found.rows);
+        }
+        return {
+          ...act,
+          status: found.ok ? 'ok' : 'idle',
+          latencyMs: found.latencyMs,
+          lastChecked: new Date().toLocaleTimeString('he-IL'),
+          sampleNote: found.ok ? undefined : found.error,
+        };
+      })
+    );
+  }, [mapCatalogRows]);
+
   const runFullConnect = useCallback(async () => {
     setIsFullConnecting(true);
     setEndpoints((prev) => prev.map((e) => ({ ...e, status: 'checking', detail: 'בודק חיבור...' })));
 
     try {
-      if (realtime.syncStatus.apiAvailable === false) {
-        setEndpoints((prev) =>
-          prev.map((e) => ({
-            ...e,
-            status: 'idle',
-            detail: 'סנכרון ישיר / מטמון פעיל (שרת /api לא זמין)',
-          }))
-        );
+      const apiOk = await ensureApiAvailability();
+      if (!apiOk) {
+        await runDirectFallbackSweep();
         return;
       }
 
-      const snapRes = await fetch('/api/connection-snapshot');
-      const snapCt = snapRes.headers.get('content-type') || '';
-      if (snapRes.ok && snapCt.includes('application/json')) {
-        const snap = await snapRes.json();
+      const snapRes = await safeJsonFetch<{
+        config?: Record<string, unknown>;
+        secretsConfigured?: typeof secretsConfigured;
+      }>('/api/connection-snapshot');
+      if (snapRes.is404) {
+        await runDirectFallbackSweep();
+        return;
+      }
+      if (snapRes.ok && snapRes.data) {
+        const snap = snapRes.data;
         if (snap.config) {
           const nonEmptyConfig = Object.fromEntries(
-            Object.entries(snap.config as Record<string, unknown>).filter(
-              ([, v]) => v !== '' && v !== null && v !== undefined
-            )
+            Object.entries(snap.config).filter(([, v]) => v !== '' && v !== null && v !== undefined)
           );
           setEnv((prev) => ({
             ...prev,
@@ -294,71 +399,75 @@ export function App() {
         }
       }
 
-      const fullRes = await fetch('/api/full-connect', { method: 'POST' });
-      const fullCt = fullRes.headers.get('content-type') || '';
-      if (fullRes.ok && fullCt.includes('application/json')) {
-        const data = await fullRes.json();
-        if (Array.isArray(data.endpoints)) {
-          setEndpoints(data.endpoints);
-        }
-        if (Array.isArray(data.gasResults)) {
-          setGasActions((prev) =>
-            prev.map((act) => {
-              const found = data.gasResults.find((g: { action: string }) => g.action === act.action);
-              if (!found) return act;
-              if (found.action === 'getCatalog' && found.ok && Array.isArray(found.data?.rows)) {
-                mapCatalogRows(found.data.rows);
-              }
-              return {
-                ...act,
-                status: found.ok ? 'ok' : 'error',
-                latencyMs: found.latencyMs,
-                lastChecked: new Date().toLocaleTimeString('he-IL'),
-                sampleNote: found.ok ? undefined : found.error || `HTTP ${found.status}`,
-              };
-            })
-          );
-        }
-        if (Array.isArray(data.geminiKeysStatus)) {
-          setServerGeminiMetrics(
-            data.geminiKeysStatus.map(
-              (k: {
-                index: number;
-                label: string;
-                maskedKey: string;
-                rawHash: string;
-                status: GeminiKeyMetric['status'];
-                isDuplicate: boolean;
-                duplicateOfIndex?: number;
-                avgLatencyMs: number;
-                liveNote?: string;
-              }) => ({
-                ...k,
-                requestsCount: k.index === 0 ? simRequestsCount : 0,
-                quotaPercent: k.status === 'active' ? 12 : 0,
-              })
-            )
-          );
-        }
-      } else if (fullRes.status === 404 || !fullCt.includes('application/json')) {
-        setEndpoints((prev) =>
-          prev.map((e) => ({
-            ...e,
-            status: 'idle',
-            detail: 'פועל במצב דפדפן/גשר מקומי (ללא 404)',
+      const fullRes = await safeJsonFetch<{
+        endpoints?: LiveConnectionEndpoint[];
+        gasResults?: Array<{
+          action: string;
+          ok: boolean;
+          status?: number;
+          latencyMs?: number;
+          error?: string;
+          data?: { rows?: Array<Record<string, unknown>> };
+        }>;
+        geminiKeysStatus?: Array<{
+          index: number;
+          label: string;
+          maskedKey: string;
+          rawHash: string;
+          status: GeminiKeyMetric['status'];
+          isDuplicate: boolean;
+          duplicateOfIndex?: number;
+          avgLatencyMs: number;
+          liveNote?: string;
+        }>;
+      }>('/api/full-connect', { method: 'POST' }, 15000);
+
+      if (fullRes.is404 || !fullRes.ok || !fullRes.data) {
+        await runDirectFallbackSweep();
+        return;
+      }
+
+      const data = fullRes.data;
+      if (Array.isArray(data.endpoints)) {
+        setEndpoints(data.endpoints);
+      }
+      if (Array.isArray(data.gasResults)) {
+        setGasActions((prev) =>
+          prev.map((act) => {
+            const found = data.gasResults?.find((g) => g.action === act.action);
+            if (!found) return act;
+            if (found.action === 'getCatalog' && found.ok && Array.isArray(found.data?.rows)) {
+              mapCatalogRows(found.data.rows);
+            }
+            return {
+              ...act,
+              status: found.ok ? 'ok' : 'error',
+              latencyMs: found.latencyMs,
+              lastChecked: new Date().toLocaleTimeString('he-IL'),
+              sampleNote: found.ok ? undefined : found.error || `HTTP ${found.status}`,
+            };
+          })
+        );
+      }
+      if (Array.isArray(data.geminiKeysStatus)) {
+        setServerGeminiMetrics(
+          data.geminiKeysStatus.map((k) => ({
+            ...k,
+            requestsCount: k.index === 0 ? simRequestsCountRef.current : 0,
+            quotaPercent: k.status === 'active' ? 12 : 0,
           }))
         );
       }
     } catch {
-      setEndpoints((prev) =>
-        prev.map((e) => ({ ...e, status: 'idle', detail: 'פועל בגיבוי גשר מקומי ומטמון' }))
-      );
+      await runDirectFallbackSweep();
     } finally {
       setIsFullConnecting(false);
     }
-  }, [mapCatalogRows, simRequestsCount, realtime.syncStatus.apiAvailable]);
+  }, [mapCatalogRows, runDirectFallbackSweep]);
 
   useEffect(() => {
+    if (didInitialConnectRef.current) return;
+    didInitialConnectRef.current = true;
     runFullConnect();
   }, [runFullConnect]);
 
@@ -389,8 +498,10 @@ export function App() {
       systemPrompt,
       dedupeGeminiKeys,
       moduleOverrides,
+      menuDesign,
+      mediaAssets,
     });
-  }, [loadedServerFile, env, tools, behaviorRules, systemPrompt, dedupeGeminiKeys, moduleOverrides]);
+  }, [loadedServerFile, env, tools, behaviorRules, systemPrompt, dedupeGeminiKeys, moduleOverrides, menuDesign, mediaAssets]);
 
   const rawAssembledCode = useMemo(
     () => assembleFullServerCode(modules, loadedServerFile ? '\n' : '\n\n'),
@@ -465,28 +576,33 @@ export function App() {
       fallbackValid: boolean,
       fallbackErrors: Array<{ line: number; column: number; text: string }>
     ) => {
-      setNodeVerifyState({ status: 'checking', errors: [] });
-      try {
-        const res = await fetch('/api/validate-syntax', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: codeToVerify }),
-        });
-        const ct = res.headers.get('content-type') || '';
-        if (!res.ok || !ct.includes('application/json')) {
-          throw new Error('fallback');
-        }
-        const data = await res.json();
-        if (data.valid) {
-          setNodeVerifyState({ status: 'valid', errors: [] });
-        } else {
-          setNodeVerifyState({ status: 'invalid', errors: data.errors || [] });
-        }
-      } catch {
+      if (!isApiAvailable()) {
         setNodeVerifyState({
           status: fallbackValid ? 'valid' : 'invalid',
           errors: fallbackErrors,
         });
+        return;
+      }
+      setNodeVerifyState({ status: 'checking', errors: [] });
+      const res = await safeJsonFetch<{
+        valid?: boolean;
+        errors?: Array<{ line: number; column: number; text: string }>;
+      }>('/api/validate-syntax', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: codeToVerify }),
+      });
+      if (!res.ok || !res.data) {
+        setNodeVerifyState({
+          status: fallbackValid ? 'valid' : 'invalid',
+          errors: fallbackErrors,
+        });
+        return;
+      }
+      if (res.data.valid) {
+        setNodeVerifyState({ status: 'valid', errors: [] });
+      } else {
+        setNodeVerifyState({ status: 'invalid', errors: res.data.errors || [] });
       }
     },
     []
@@ -564,6 +680,7 @@ export function App() {
         blocks,
         blockOverrides: {},
       });
+      setTools((prevTools) => extractToolsFromServerCode(repair.repairedCode, prevTools));
       const postValid = validateJavaScriptSyntax(repair.repairedCode, blocks.length);
       verifyCodeWithServer(repair.repairedCode, postValid.valid, postValid.errors);
     },
@@ -572,13 +689,19 @@ export function App() {
 
   const handleLoadAttachedServerFile = useCallback(async () => {
     try {
-      const res = await fetch('/api/attached-server-file');
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
-        const data = await res.json();
-        if (data.ok && typeof data.content === 'string') {
-          handleLoadRawServerCode(data.fileName || 'noa_server_2_988b76d9.mjs', data.content);
+      if (isApiAvailable()) {
+        const res = await safeJsonFetch<{ ok?: boolean; fileName?: string; content?: string }>(
+          '/api/attached-server-file'
+        );
+        if (res.ok && res.data?.ok && typeof res.data.content === 'string') {
+          handleLoadRawServerCode(res.data.fileName || 'noa_server_v2_3.mjs', res.data.content);
+          return;
         }
+      }
+      const staticRes = await fetch('/assets/aistudio/gemini-code-1796892618665_b7e9b839.js');
+      if (staticRes.ok) {
+        const content = await staticRes.text();
+        handleLoadRawServerCode('noa_server_v2_3.mjs', content);
       }
     } catch {
       // ignore offline
@@ -590,54 +713,89 @@ export function App() {
       prev.map((a) => (a.action === action ? { ...a, status: 'testing', sampleNote: undefined } : a))
     );
 
-    try {
-      const res = await fetch('/api/gas-probe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          gasExecUrl: env.gasExecUrl,
-          gasToken: env.gasToken || '__SERVER_ENV__',
-          action,
-        }),
-      });
-      const data = await res.json();
-
-      if (data.ok) {
-        if (action === 'getCatalog' && Array.isArray(data.data?.rows)) {
-          mapCatalogRows(data.data.rows);
-        }
-
-        setGasActions((prev) =>
-          prev.map((a) =>
-            a.action === action
-              ? {
-                  ...a,
-                  status: 'ok',
-                  latencyMs: data.latencyMs,
-                  lastChecked: new Date().toLocaleTimeString('he-IL'),
-                }
-              : a
-          )
-        );
-      } else {
-        setGasActions((prev) =>
-          prev.map((a) =>
-            a.action === action
-              ? {
-                  ...a,
-                  status: 'error',
-                  latencyMs: data.latencyMs,
-                  sampleNote: data.error || `HTTP ${data.status}`,
-                }
-              : a
-          )
-        );
+    if (!isApiAvailable()) {
+      const direct = await probeGasDirect(envRef.current, action);
+      if (direct.ok && action === 'getCatalog' && Array.isArray(direct.data?.rows)) {
+        mapCatalogRows(direct.data.rows as Array<Record<string, unknown>>);
       }
-    } catch (err) {
       setGasActions((prev) =>
         prev.map((a) =>
           a.action === action
-            ? { ...a, status: 'error', sampleNote: err instanceof Error ? err.message : 'network_error' }
+            ? {
+                ...a,
+                status: direct.ok ? 'ok' : 'error',
+                latencyMs: direct.latencyMs,
+                lastChecked: new Date().toLocaleTimeString('he-IL'),
+                sampleNote: direct.ok ? undefined : direct.error,
+              }
+            : a
+        )
+      );
+      return;
+    }
+
+    const res = await safeJsonFetch<{
+      ok?: boolean;
+      status?: number;
+      latencyMs?: number;
+      error?: string;
+      data?: { rows?: Array<Record<string, unknown>> };
+    }>('/api/gas-probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        gasExecUrl: env.gasExecUrl,
+        gasToken: env.gasToken || '__SERVER_ENV__',
+        action,
+      }),
+    });
+
+    if (res.is404) {
+      const direct = await probeGasDirect(envRef.current, action);
+      setGasActions((prev) =>
+        prev.map((a) =>
+          a.action === action
+            ? {
+                ...a,
+                status: direct.ok ? 'ok' : 'error',
+                latencyMs: direct.latencyMs,
+                lastChecked: new Date().toLocaleTimeString('he-IL'),
+                sampleNote: direct.ok ? undefined : direct.error,
+              }
+            : a
+        )
+      );
+      return;
+    }
+
+    const data = res.data;
+    if (res.ok && data?.ok) {
+      if (action === 'getCatalog' && Array.isArray(data.data?.rows)) {
+        mapCatalogRows(data.data.rows);
+      }
+
+      setGasActions((prev) =>
+        prev.map((a) =>
+          a.action === action
+            ? {
+                ...a,
+                status: 'ok',
+                latencyMs: data.latencyMs,
+                lastChecked: new Date().toLocaleTimeString('he-IL'),
+              }
+            : a
+        )
+      );
+    } else {
+      setGasActions((prev) =>
+        prev.map((a) =>
+          a.action === action
+            ? {
+                ...a,
+                status: 'error',
+                latencyMs: data?.latencyMs,
+                sampleNote: data?.error || res.error || `HTTP ${res.status}`,
+              }
             : a
         )
       );
@@ -675,6 +833,8 @@ export function App() {
 
   const unreadTotal = realtime.chats.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
 
+  const openHandoffsCount = workspaceSync.handoffs.filter((h) => h.status !== 'done').length;
+
   const navItems: Array<{
     id: StudioTab;
     label: string;
@@ -684,10 +844,29 @@ export function App() {
   }> = [
     {
       id: 'whatsapp',
-      label: 'מרכז WhatsApp וסימולטור חי',
+      label: 'ווטסאפ ווב של נועה',
       subLabel: 'WhatsAppLiveCanvas',
       icon: <MessageSquare className="w-4 h-4 shrink-0" />,
       badge: unreadTotal > 0 ? unreadTotal : undefined,
+    },
+    {
+      id: 'calendar_ops',
+      label: 'יומן ראמי, משימות ופניות',
+      subLabel: 'rami.msarwa1@gmail.com',
+      icon: <Calendar className="w-4 h-4 shrink-0" />,
+      badge: openHandoffsCount > 0 ? openHandoffsCount : undefined,
+    },
+    {
+      id: 'noa_design_server',
+      label: 'עיצוב ושרת נועה',
+      subLabel: 'noa_server_2 LIVE_CONFIG',
+      icon: <Sliders className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: 'menu_studio',
+      label: 'קנבס עיצוב תפריט ומדיה',
+      subLabel: 'MenuDesignerCanvas',
+      icon: <LayoutTemplate className="w-4 h-4 shrink-0" />,
     },
     {
       id: 'cloud_studio',
@@ -817,6 +996,16 @@ export function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <GoogleAuthBanner
+              compact
+              user={workspaceSync.user}
+              hasCalendarToken={Boolean(workspaceSync.googleAccessToken)}
+              onSignIn={workspaceSync.handleGoogleLogin}
+              onSignOut={workspaceSync.handleLogout}
+              onRefreshCalendar={() => workspaceSync.syncGoogleCalendar()}
+              authError={workspaceSync.authError}
+            />
+
             <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
               <select
@@ -832,7 +1021,7 @@ export function App() {
             </div>
 
             <a
-              href="/api/skill-download"
+              href="/skills/noa-gas-architect/SKILL.md"
               download="noa-gas-architect-SKILL.md"
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
             >
@@ -878,8 +1067,31 @@ export function App() {
               soundEnabled={soundEnabled}
               localBridgeUrl={realtime.localBridgeUrl}
               noaAutoReplyEnabled={noaAutoReplyEnabled}
+              contactsMemory={workspaceSync.contacts}
+              handoffs={workspaceSync.handoffs}
+              calendarEvents={workspaceSync.calendarEvents}
+              focusedChatRequest={focusedChatRequest}
+              onSaveContactMemory={workspaceSync.upsertContactMemory}
+              onMarkHandoffDone={async (phoneKey) => {
+                const normalized = normalizePhoneKey(phoneKey);
+                const targets = workspaceSync.handoffs.filter(
+                  (h) => normalizePhoneKey(h.contactPhoneKey) === normalized && h.status !== 'done'
+                );
+                await Promise.all(
+                  targets.map((t) =>
+                    workspaceSync.upsertHandoff({
+                      ...t,
+                      status: 'done',
+                      updatedAt: new Date().toISOString(),
+                    })
+                  )
+                );
+              }}
+              onQuickScheduleMeeting={workspaceSync.scheduleCalendarMeeting}
+              onOpenCalendarTab={() => setActiveTab('calendar_ops')}
               onToggleSound={() => setSoundEnabled((s) => !s)}
               onChangeLocalBridgeUrl={realtime.setLocalBridgeUrl}
+              onToggleAllowLocalBridge={realtime.setAllowLocalBridge}
               onSyncLocalBridge={realtime.syncWithLocalBridge}
               onToggleGlobalNoaAutoReply={async (enabled) => {
                 setNoaAutoReplyEnabled(enabled);
@@ -891,6 +1103,79 @@ export function App() {
                 setSimRequestsCount((c) => c + 1);
                 setSimAvgLatency((prev) => (prev === 0 ? latencyMs : Math.round((prev + latencyMs) / 2)));
               }}
+            />
+          )}
+
+          {activeTab === 'calendar_ops' && (
+            <RamiCalendarAndOpsPanel
+              user={workspaceSync.user}
+              hasCalendarToken={Boolean(workspaceSync.googleAccessToken)}
+              authError={workspaceSync.authError}
+              firestoreConnected={workspaceSync.firestoreConnected}
+              calendarBanner={workspaceSync.calendarBanner}
+              contacts={workspaceSync.contacts}
+              handoffs={workspaceSync.handoffs}
+              tasks={workspaceSync.tasks}
+              calendarEvents={workspaceSync.calendarEvents}
+              onSignIn={workspaceSync.handleGoogleLogin}
+              onSignOut={workspaceSync.handleLogout}
+              onRefreshCalendar={() => workspaceSync.syncGoogleCalendar()}
+              onJumpToChat={handleJumpToChatFromCalendar}
+              onUpdateHandoff={workspaceSync.upsertHandoff}
+              onUpsertTask={workspaceSync.upsertTask}
+              onScheduleMeeting={workspaceSync.scheduleCalendarMeeting}
+            />
+          )}
+
+          {activeTab === 'noa_design_server' && (
+            <NoaDesignAndServerTab
+              config={workspaceSync.noaLiveConfig}
+              operator={operator}
+              isAdminUser={workspaceSync.isAdminUser}
+              firestoreConnected={workspaceSync.firestoreConnected}
+              onSaveConfig={workspaceSync.saveNoaLiveConfig}
+            />
+          )}
+
+          {activeTab === 'menu_studio' && (
+            <MenuDesignerCanvas
+              menuDesign={menuDesign}
+              mediaAssets={mediaAssets}
+              operator={operator}
+              chats={realtime.chats}
+              fullServerCode={fullCode}
+              onChangeMenuDesign={(next) => {
+                setMenuDesign(next);
+                setLoadedServerFile(null);
+              }}
+              onChangeMediaAssets={(next) => {
+                setMediaAssets(next);
+                setLoadedServerFile(null);
+              }}
+              onApplyAndSaveToCloud={() =>
+                realtime.saveCloudConfig({
+                  tools,
+                  behaviorRules,
+                  systemPrompt,
+                  hotReloadEnabled,
+                  noaAutoReplyEnabled,
+                  defaultParallelRule,
+                  menuDesign,
+                  diffSummary: `עדכון עיצוב תפריט ומדיה (${menuDesign.heroMediaKey})`,
+                })
+              }
+              onSendDesignedMenuToChat={async (chatId, menuText, heroAsset) => {
+                return realtime.sendMessage({
+                  chatId,
+                  text: menuText,
+                  role: 'noa',
+                  senderName: 'נועה AI',
+                  source: heroAsset ? `תפריט מעוצב · ${heroAsset.key}` : 'תפריט מעוצב',
+                  productCard: heroAsset ? mediaAssetToProductCard(heroAsset) : undefined,
+                });
+              }}
+              onDownloadFullServerCode={handleDownloadFullCode}
+              onOpenServerCodeStudio={() => setActiveTab('cloud_studio')}
             />
           )}
 
@@ -918,6 +1203,7 @@ export function App() {
                   hotReloadEnabled,
                   noaAutoReplyEnabled,
                   defaultParallelRule,
+                  menuDesign,
                   diffSummary,
                 })
               }
@@ -972,15 +1258,129 @@ export function App() {
               }}
               onSaveTool={(tool) => {
                 setNodeVerifyState({ status: 'idle', errors: [] });
-                setTools((prev) => {
-                  const idx = prev.findIndex((t) => t.id === tool.id || t.name === tool.name);
-                  if (idx >= 0) return prev.map((t, i) => (i === idx ? tool : t));
-                  return [...prev, tool];
-                });
+                const idx = tools.findIndex((t) => t.id === tool.id || t.name === tool.name);
+                const nextTools =
+                  idx >= 0 ? tools.map((t, i) => (i === idx ? tool : t)) : [...tools, tool];
+                setTools(nextTools);
+                if (loadedServerFile) {
+                  const patched = patchToolsIntoServerCode(fullCode, nextTools);
+                  const reSplit = splitLoadedCodeIntoModules(patched, loadedServerFile.fileName);
+                  setLoadedServerFile((prev) =>
+                    prev ? { ...prev, blocks: reSplit, blockOverrides: {} } : null
+                  );
+                }
               }}
               onDeleteTool={(id) => {
                 setNodeVerifyState({ status: 'idle', errors: [] });
-                setTools((prev) => prev.filter((t) => t.id !== id));
+                const nextTools = tools.filter((t) => t.id !== id);
+                setTools(nextTools);
+                if (loadedServerFile) {
+                  const patched = patchToolsIntoServerCode(fullCode, nextTools);
+                  const reSplit = splitLoadedCodeIntoModules(patched, loadedServerFile.fileName);
+                  setLoadedServerFile((prev) =>
+                    prev ? { ...prev, blocks: reSplit, blockOverrides: {} } : null
+                  );
+                }
+              }}
+              onTestTool={async (tool, args): Promise<LiveToolTestResult> => {
+                const startedAt = Date.now();
+                const stringArgs = Object.fromEntries(
+                  Object.entries(args).map(([k, v]) => [k, String(v ?? '')])
+                );
+
+                if (tool.gasMethod === 'internal') {
+                  return {
+                    ok: true,
+                    latencyMs: Math.max(12, Date.now() - startedAt),
+                    sourceLabel: 'סימולציית כלי שרת פנימי',
+                    requestPayload: { tool: tool.name, action: tool.gasAction, args },
+                    responseData: {
+                      ok: true,
+                      mode: 'internal_server_tool',
+                      tool: tool.name,
+                      action: tool.gasAction,
+                      executedAt: new Date().toLocaleTimeString('he-IL'),
+                      receivedArgs: args,
+                    },
+                  };
+                }
+
+                if (isApiAvailable()) {
+                  const res = await safeJsonFetch<{
+                    ok?: boolean;
+                    status?: number;
+                    latencyMs?: number;
+                    error?: string;
+                    data?: Record<string, unknown>;
+                  }>(
+                    '/api/gas-probe',
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        gasExecUrl: envRef.current.gasExecUrl,
+                        gasToken: envRef.current.gasToken || '__SERVER_ENV__',
+                        action: tool.gasAction,
+                        ...stringArgs,
+                      }),
+                    },
+                    9000
+                  );
+                  if (!res.is404 && res.data) {
+                    return {
+                      ok: Boolean(res.ok && res.data.ok),
+                      latencyMs: res.data.latencyMs ?? Date.now() - startedAt,
+                      sourceLabel: 'GAS דרך שרת מקומי (/api/gas-probe)',
+                      requestPayload: { action: tool.gasAction, ...args },
+                      responseData: res.data.data || res.data,
+                      error: res.data.error,
+                    };
+                  }
+                }
+
+                const direct = await probeGasDirect(envRef.current, tool.gasAction, stringArgs);
+                if (direct.ok) {
+                  return {
+                    ok: true,
+                    latencyMs: direct.latencyMs,
+                    sourceLabel: 'GAS ישיר מדפדפן',
+                    requestPayload: { action: tool.gasAction, ...args },
+                    responseData: direct.data || {},
+                  };
+                }
+
+                if (tool.gasAction === 'getCatalog' || tool.name === 'lookup_logistics_product') {
+                  const q = String(args.query || args.q || '').trim().toLowerCase();
+                  const matches = catalog.filter(
+                    (c) =>
+                      !q ||
+                      c.name.toLowerCase().includes(q) ||
+                      c.sku.toLowerCase().includes(q) ||
+                      c.keywords.some((kw) => kw.toLowerCase().includes(q))
+                  );
+                  return {
+                    ok: true,
+                    latencyMs: direct.latencyMs || Date.now() - startedAt,
+                    sourceLabel: 'קטלוג מקומי מסונכרן (Fallback)',
+                    requestPayload: { action: tool.gasAction, ...args },
+                    responseData: {
+                      ok: true,
+                      fallback: true,
+                      gasNote: direct.error,
+                      count: matches.length,
+                      rows: matches.slice(0, 6),
+                    },
+                  };
+                }
+
+                return {
+                  ok: false,
+                  latencyMs: direct.latencyMs || Date.now() - startedAt,
+                  sourceLabel: 'בדיקת GAS ישירה',
+                  requestPayload: { action: tool.gasAction, ...args },
+                  responseData: { ok: false, error: direct.error || 'לא התקבלה תגובה תקינה מ-GAS' },
+                  error: direct.error,
+                };
               }}
             />
           )}
@@ -990,6 +1390,7 @@ export function App() {
               operator={operator}
               onSelectOperatorRole={setOperatorRole}
               chats={realtime.chats}
+              messagesByChat={realtime.messagesByChat}
               alerts={realtime.alerts}
               syncStatus={realtime.syncStatus}
               tools={tools}

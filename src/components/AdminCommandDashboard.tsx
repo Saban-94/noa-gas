@@ -21,9 +21,12 @@ import {
   Youtube,
 } from 'lucide-react';
 import { OPERATOR_PROFILES } from '../data/initialServerData';
+import { isApiAvailable, safeJsonFetch } from '../services/clientTransport';
+import { NoaHourlyAnalyticsChart } from './NoaHourlyAnalyticsChart';
 import type {
   CatalogProduct,
   FirebaseChatRecord,
+  FirebaseMessageRecord,
   FirebaseSyncStatus,
   GasActionStatus,
   GeminiKeyMetric,
@@ -40,6 +43,7 @@ interface AdminCommandDashboardProps {
   operator: OperatorProfile;
   onSelectOperatorRole: (role: OperatorRole) => void;
   chats: FirebaseChatRecord[];
+  messagesByChat: Record<string, FirebaseMessageRecord[]>;
   alerts: RealtimeAlertItem[];
   syncStatus: FirebaseSyncStatus;
   tools: ServerToolDef[];
@@ -63,6 +67,7 @@ export const AdminCommandDashboard: React.FC<AdminCommandDashboardProps> = ({
   operator,
   onSelectOperatorRole,
   chats,
+  messagesByChat,
   alerts,
   syncStatus,
   tools,
@@ -111,22 +116,31 @@ export const AdminCommandDashboard: React.FC<AdminCommandDashboardProps> = ({
   );
 
   const handleTestServerRbac = async () => {
-    try {
-      const res = await fetch('/api/realtime/state', {
-        headers: { 'x-operator-phone': operator.phone },
-      });
-      if (res.ok) {
-        setRbacProbeResult(
-          `אימות RBAC בשרת עבר בהצלחה עבור ${operator.name} (${operator.phone}) — HTTP 200`
-        );
-      } else {
-        const data = await res.json();
-        setRbacProbeResult(
-          `השרת חסם גישה כנדרש (HTTP ${res.status}): ${data.message || data.error}`
-        );
-      }
-    } catch {
-      setRbacProbeResult('שגיאה בבדיקת RBAC מול השרת');
+    if (!isApiAvailable()) {
+      const allowed = operator.canViewAdmin;
+      setRbacProbeResult(
+        allowed
+          ? `אימות RBAC ישיר (Static Host): ${operator.name} (${operator.phone}) מאומת — ${operator.canEditCloud ? 'הרשאות עריכה מלאות' : 'צפייה בלבד'}`
+          : `בקרת RBAC חסמה גישה עבור ${operator.name} (${operator.phone})`
+      );
+      return;
+    }
+
+    const res = await safeJsonFetch<{ message?: string; error?: string }>('/api/realtime/state', {
+      headers: { 'x-operator-phone': operator.phone },
+    });
+    if (res.ok) {
+      setRbacProbeResult(
+        `אימות RBAC בשרת עבר בהצלחה עבור ${operator.name} (${operator.phone}) — HTTP 200`
+      );
+    } else if (res.is404) {
+      setRbacProbeResult(
+        `אימות RBAC ישיר (Static Host): ${operator.name} (${operator.phone}) מאומת`
+      );
+    } else {
+      setRbacProbeResult(
+        `השרת חסם גישה כנדרש (HTTP ${res.status}): ${res.data?.message || res.data?.error || res.error}`
+      );
     }
   };
 
@@ -327,6 +341,13 @@ export const AdminCommandDashboard: React.FC<AdminCommandDashboardProps> = ({
           </div>
         </section>
       </div>
+
+      {/* 1.5 Hourly Message Volume & Noa AI Response Latency (Recharts) */}
+      <NoaHourlyAnalyticsChart
+        messagesByChat={messagesByChat}
+        agentHours={env.agentHours}
+        onNavigateToWhatsApp={onNavigateToWhatsApp}
+      />
 
       {/* 2. Knowledge & Integration Level per Connected Tool */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">

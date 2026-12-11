@@ -301,12 +301,12 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
             </button>
 
             <a
-              href="/api/server-v2-download"
-              download="noa_server_v2.mjs"
+              href="/assets/aistudio/gemini-code-1796892618665_b7e9b839.js"
+              download="noa_server_v2_3.mjs"
               className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-4 h-4" />
-              <span>הורד noa_server_v2.mjs המוכן</span>
+              <span>הורד noa_server_v2_3.mjs המוכן</span>
             </a>
 
             <button
@@ -479,7 +479,7 @@ export const ServerCodeCanvas: React.FC<ServerCodeCanvasProps> = ({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
             >
               <FileCode2 className="w-3.5 h-3.5 text-slate-600" />
-              <span>{isLoadingAttached ? 'טוען...' : 'טען noa_server_2_988b76d9.mjs מהשרת'}</span>
+              <span>{isLoadingAttached ? 'טוען...' : 'טען noa_server_v2_3.mjs (1,213 שורות) מהשרת'}</span>
             </button>
 
             {loadedFileName && (

@@ -1,21 +1,33 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BellOff,
   BellRing,
   Bot,
+  Briefcase,
+  Calendar,
   Check,
   CheckCheck,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
+  Cloud,
   Cpu,
   Download,
   Eye,
   Hand,
+  Heart,
   Image as ImageIcon,
   Lock,
+  MapPin,
+  Mic,
   Radio,
+  RefreshCw,
+  Save,
   Search,
   Send,
+  Server,
   ShieldCheck,
   Sparkles,
   Truck,
@@ -24,21 +36,55 @@ import {
   Volume2,
   VolumeX,
   Youtube,
+  Zap,
 } from 'lucide-react';
 import { SIMULATOR_PERSONAS } from '../data/initialServerData';
 import { exportChatHistory, type SendMessageOptions } from '../services/firebaseRealtimeLayer';
+import {
+  getSavedNoaPublicUrl,
+  getSavedWaConnectionMode,
+  isApiAvailable,
+  probeLocalNoaHealthCandidates,
+  safeJsonFetch,
+  saveNoaPublicUrl,
+  saveWaConnectionMode,
+  type LocalNoaHealthStatus,
+} from '../services/clientTransport';
+import { normalizePhoneKey } from '../services/firestoreWorkspaceSync';
+import {
+  buildProMenuCardText,
+  mediaAssetToProductCard,
+  STUDIO_MEDIA_ITEMS,
+  type StudioMediaAsset,
+} from '../utils/mediaStudio';
+import { StudioCanvasImage } from './StudioCanvasImage';
 import type {
   BehaviorRuleDef,
   CatalogProduct,
   ChatFilterMode,
   ChatWorkMode,
+  ContextScope,
   FirebaseChatRecord,
   FirebaseMessageRecord,
   FirebaseSyncStatus,
+  HandoffInquiry,
+  OperationalStatusTag,
   OperatorProfile,
   ParallelInterventionRule,
+  RamiCalendarEvent,
   ServerToolDef,
+  WhatsAppConnectionMode,
+  WhatsappContactMemory,
 } from '../types/studio';
+
+export interface FocusedChatJumpRequest {
+  chatId: string;
+  phoneKey?: string;
+  participantName?: string;
+  eventTitle?: string;
+  eventTime?: string;
+  nonce: number;
+}
 
 interface WhatsAppLiveCanvasProps {
   chats: FirebaseChatRecord[];
@@ -52,9 +98,31 @@ interface WhatsAppLiveCanvasProps {
   soundEnabled: boolean;
   localBridgeUrl: string;
   noaAutoReplyEnabled: boolean;
+  contactsMemory?: WhatsappContactMemory[];
+  handoffs?: HandoffInquiry[];
+  calendarEvents?: RamiCalendarEvent[];
+  focusedChatRequest?: FocusedChatJumpRequest | null;
+  onSaveContactMemory?: (memory: WhatsappContactMemory) => Promise<unknown>;
+  onMarkHandoffDone?: (phoneKey: string) => Promise<void>;
+  onQuickScheduleMeeting?: (input: {
+    title: string;
+    startIso: string;
+    endIso: string;
+    participantName: string;
+    contactPhoneKey: string;
+    chatId: string;
+    contextScope: ContextScope;
+    notes: string;
+    syncToGoogleCalendar: boolean;
+  }) => Promise<{ event: RamiCalendarEvent; googleNotice?: string }>;
+  onOpenCalendarTab?: () => void;
   onToggleSound: () => void;
   onChangeLocalBridgeUrl: (url: string) => void;
-  onSyncLocalBridge: (customUrl?: string) => Promise<{ ok: boolean; whatsappReady: boolean; count: number }>;
+  onToggleAllowLocalBridge?: (allowed: boolean) => void;
+  onSyncLocalBridge: (
+    customUrl?: string,
+    opts?: { manual?: boolean }
+  ) => Promise<{ ok: boolean; whatsappReady: boolean; count: number }>;
   onToggleGlobalNoaAutoReply: (enabled: boolean) => Promise<{ ok: boolean; error?: string }>;
   onUpdateChatSettings: (
     chatId: string,
@@ -80,12 +148,20 @@ const PARALLEL_RULE_OPTIONS: Array<{ id: ParallelInterventionRule; label: string
 ];
 
 const FILTER_TABS: Array<{ id: ChatFilterMode; label: string }> = [
-  { id: 'all', label: 'הכל' },
-  { id: 'unread', label: 'לא נקרא' },
-  { id: 'takeover', label: 'השתלטות' },
+  { id: 'all', label: 'הכול' },
+  { id: 'business', label: 'עסקי' },
+  { id: 'personal', label: 'אישי' },
+  { id: 'open_inquiries', label: 'פניות פתוחות' },
   { id: 'dispatch_group', label: 'קבוצת סידור' },
-  { id: 'private', label: 'פרטי' },
+  { id: 'takeover', label: 'השתלטות' },
 ];
+
+const STATUS_TAG_LABELS: Record<OperationalStatusTag, { label: string; cls: string }> = {
+  open: { label: 'פתוח', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+  handoff_to_rami: { label: 'הועבר לראמי', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+  done: { label: 'בוצע', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  muted: { label: 'מושתק', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+};
 
 function getInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -221,8 +297,17 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
   soundEnabled,
   localBridgeUrl,
   noaAutoReplyEnabled,
+  contactsMemory = [],
+  handoffs = [],
+  calendarEvents = [],
+  focusedChatRequest,
+  onSaveContactMemory,
+  onMarkHandoffDone,
+  onQuickScheduleMeeting,
+  onOpenCalendarTab,
   onToggleSound,
   onChangeLocalBridgeUrl,
+  onToggleAllowLocalBridge,
   onSyncLocalBridge,
   onToggleGlobalNoaAutoReply,
   onUpdateChatSettings,
@@ -239,9 +324,45 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [expandedTraceIds, setExpandedTraceIds] = useState<Record<string, boolean>>({});
   const [showBridgePanel, setShowBridgePanel] = useState(false);
+  const [showMediaCanvas, setShowMediaCanvas] = useState(false);
   const [bridgeInputUrl, setBridgeInputUrl] = useState(localBridgeUrl || 'http://localhost:3001');
   const [isBridgeSyncing, setIsBridgeSyncing] = useState(false);
   const [isTogglingAutoReply, setIsTogglingAutoReply] = useState(false);
+  const [connectionMode, setConnectionMode] = useState<WhatsAppConnectionMode>(() =>
+    getSavedWaConnectionMode()
+  );
+  const [noaPublicUrl, setNoaPublicUrl] = useState<string>(() => getSavedNoaPublicUrl());
+  const [localHealth, setLocalHealth] = useState<LocalNoaHealthStatus>({
+    reachable: Boolean(syncStatus.localBridgeConnected),
+    isNoaReady: Boolean(syncStatus.localWhatsappReady),
+    activeEndpoint: getSavedNoaPublicUrl(),
+    latencyMs: 0,
+  });
+  const [isCheckingLocalHealth, setIsCheckingLocalHealth] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<'memory' | 'brain'>('memory');
+  const [meetingFocusBanner, setMeetingFocusBanner] = useState<{
+    eventTitle: string;
+    eventTime: string;
+    participantName?: string;
+  } | null>(null);
+
+  // Quick memory editor draft
+  const [memoryDraftSummary, setMemoryDraftSummary] = useState('');
+  const [memoryDraftNotes, setMemoryDraftNotes] = useState('');
+  const [memoryDraftSite, setMemoryDraftSite] = useState('');
+  const [memoryDraftScope, setMemoryDraftScope] = useState<ContextScope>('business');
+  const [memoryDraftStatus, setMemoryDraftStatus] = useState<OperationalStatusTag>('open');
+  const [isSavingMemory, setIsSavingMemory] = useState(false);
+
+  // Quick calendar meeting modal (mandatory confirmation before Google Calendar write)
+  const [showQuickMeetingModal, setShowQuickMeetingModal] = useState(false);
+  const [meetingDraftTitle, setMeetingDraftTitle] = useState('');
+  const [meetingDraftDate, setMeetingDraftDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [meetingDraftTime, setMeetingDraftTime] = useState('11:00');
+  const [meetingDraftNotes, setMeetingDraftNotes] = useState('');
+  const [meetingSyncGoogle, setMeetingSyncGoogle] = useState(true);
+  const [isCreatingMeeting, setIsCreatingMeeting] = useState(false);
+
   const [incomingToast, setIncomingToast] = useState<{
     chatId: string;
     senderName: string;
@@ -256,10 +377,159 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
     setBridgeInputUrl(localBridgeUrl || 'http://localhost:3001');
   }, [localBridgeUrl]);
 
+  const refreshLocalServerHealth = async (preferredUrl?: string) => {
+    setIsCheckingLocalHealth(true);
+    const status = await probeLocalNoaHealthCandidates(preferredUrl ?? noaPublicUrl);
+    setLocalHealth(status);
+    setIsCheckingLocalHealth(false);
+    return status;
+  };
+
+  // Single controlled local server /health check on mount & when mode changes to local/auto
+  useEffect(() => {
+    if (connectionMode === 'cloud') return;
+    void refreshLocalServerHealth(noaPublicUrl);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionMode]);
+
+  const handleConnectionModeSelect = (nextMode: WhatsAppConnectionMode) => {
+    setConnectionMode(nextMode);
+    saveWaConnectionMode(nextMode);
+    setActionNotice(
+      nextMode === 'local'
+        ? 'מצב שידור: שרת מקומי בלבד (Local). הודעות יישלחו דרך השרת המקומי.'
+        : nextMode === 'cloud'
+        ? 'מצב שידור: Cloud API / Vercel בלבד. הקנבס מסתנכרן מול הענן ו-Firestore.'
+        : 'מצב שידור: אוטומטי (Auto) — מעדיף שרת מקומי כשזמין ונופל חלקית לענן.'
+    );
+  };
+
+  const activeTransportChannelLabel = useMemo(() => {
+    if (connectionMode === 'cloud') {
+      return {
+        label: 'ענן פעיל (Cloud API + Firestore / RTDB)',
+        cls: 'text-blue-700 bg-blue-50 border-blue-200',
+        isLocalActive: false,
+      };
+    }
+    if (connectionMode === 'local') {
+      if (localHealth.reachable && localHealth.isNoaReady) {
+        return {
+          label: `שרת מקומי פעיל (${localHealth.activeEndpoint}) · isNoaReady`,
+          cls: 'text-emerald-800 bg-emerald-50 border-emerald-200',
+          isLocalActive: true,
+        };
+      }
+      if (localHealth.reachable) {
+        return {
+          label: `שרת מקומי זמין (${localHealth.activeEndpoint}) · ממתין ל-WhatsApp Ready`,
+          cls: 'text-amber-800 bg-amber-50 border-amber-200',
+          isLocalActive: true,
+        };
+      }
+      return {
+        label: 'מצב מקומי — השרת המקומי אינו זמין כרגע',
+        cls: 'text-rose-700 bg-rose-50 border-rose-200',
+        isLocalActive: false,
+      };
+    }
+    // auto
+    if (localHealth.reachable && localHealth.isNoaReady) {
+      return {
+        label: `Auto → שרת מקומי מחובר (${localHealth.activeEndpoint})`,
+        cls: 'text-emerald-800 bg-emerald-50 border-emerald-200',
+        isLocalActive: true,
+      };
+    }
+    return {
+      label: 'Auto → Cloud API / Firestore (נפילה אוטומטית מהשרת המקומי)',
+      cls: 'text-blue-700 bg-blue-50 border-blue-200',
+      isLocalActive: false,
+    };
+  }, [connectionMode, localHealth]);
+
+  // Handle jump-to-chat from Calendar event
+  useEffect(() => {
+    if (!focusedChatRequest) return;
+    const targetPhoneKey = normalizePhoneKey(focusedChatRequest.phoneKey || focusedChatRequest.chatId);
+    const matched =
+      chats.find((c) => c.chatId === focusedChatRequest.chatId) ||
+      chats.find((c) => normalizePhoneKey(c.phone) === targetPhoneKey);
+
+    setFilterMode('all');
+    setSearchQuery('');
+    if (matched) {
+      setSelectedChatId(matched.chatId);
+    } else if (focusedChatRequest.chatId) {
+      setSelectedChatId(focusedChatRequest.chatId);
+    }
+    if (focusedChatRequest.eventTitle) {
+      setMeetingFocusBanner({
+        eventTitle: focusedChatRequest.eventTitle,
+        eventTime: focusedChatRequest.eventTime || '',
+        participantName: focusedChatRequest.participantName,
+      });
+    }
+  }, [focusedChatRequest, chats]);
+
+  const contactsByPhoneKey = useMemo(() => {
+    const map = new Map<string, WhatsappContactMemory>();
+    for (const c of contactsMemory) {
+      map.set(normalizePhoneKey(c.phoneKey || c.phone), c);
+    }
+    return map;
+  }, [contactsMemory]);
+
   const selectedChat = useMemo(
     () => chats.find((c) => c.chatId === selectedChatId) || chats[0],
     [chats, selectedChatId]
   );
+
+  const selectedPhoneKey = useMemo(
+    () => (selectedChat ? normalizePhoneKey(selectedChat.phone || selectedChat.chatId) : ''),
+    [selectedChat]
+  );
+
+  const selectedContactMemory = useMemo(
+    () => (selectedPhoneKey ? contactsByPhoneKey.get(selectedPhoneKey) : undefined),
+    [contactsByPhoneKey, selectedPhoneKey]
+  );
+
+  const selectedChatMeetings = useMemo(
+    () =>
+      calendarEvents.filter(
+        (ev) =>
+          (selectedChat && ev.chatId === selectedChat.chatId) ||
+          (selectedPhoneKey && normalizePhoneKey(ev.contactPhoneKey) === selectedPhoneKey)
+      ),
+    [calendarEvents, selectedChat, selectedPhoneKey]
+  );
+
+  // Sync inspector draft fields when switching active chat
+  useEffect(() => {
+    if (!selectedChat) return;
+    const mem = selectedContactMemory;
+    const isPersonal =
+      mem?.contextScope === 'personal' ||
+      selectedChat.tier === 'PERSONAL_FRIENDS' ||
+      selectedChat.phone.includes('508861080');
+    setMemoryDraftScope(isPersonal ? 'personal' : 'business');
+    setMemoryDraftStatus(
+      mem?.statusTag ||
+        (selectedChat.blocked
+          ? 'muted'
+          : handoffs.some(
+              (h) =>
+                normalizePhoneKey(h.contactPhoneKey) === selectedPhoneKey &&
+                h.status === 'handoff_to_rami'
+            )
+          ? 'handoff_to_rami'
+          : 'open')
+    );
+    setMemoryDraftSummary(mem?.memorySummary || selectedChat.notes || '');
+    setMemoryDraftNotes(mem?.notes || '');
+    setMemoryDraftSite(mem?.activeSite || selectedChat.activeSite || '');
+  }, [selectedChat, selectedContactMemory, selectedPhoneKey, handoffs]);
 
   const currentMessages = useMemo(
     () => (selectedChat ? messagesByChat[selectedChat.chatId] || [] : []),
@@ -301,6 +571,22 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
   const filteredChats = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return chats.filter((chat) => {
+      const pKey = normalizePhoneKey(chat.phone || chat.chatId);
+      const mem = contactsByPhoneKey.get(pKey);
+      const isPersonal =
+        mem?.contextScope === 'personal' ||
+        chat.tier === 'PERSONAL_FRIENDS' ||
+        chat.phone.includes('508861080');
+      const hasOpenInquiry =
+        mem?.statusTag === 'open' ||
+        mem?.statusTag === 'handoff_to_rami' ||
+        handoffs.some(
+          (h) => normalizePhoneKey(h.contactPhoneKey) === pKey && h.status !== 'done'
+        );
+
+      if (filterMode === 'business' && (isPersonal || chat.chatType === 'dispatch_group')) return false;
+      if (filterMode === 'personal' && !isPersonal) return false;
+      if (filterMode === 'open_inquiries' && !hasOpenInquiry) return false;
       if (filterMode === 'unread' && chat.unreadCount === 0) return false;
       if (filterMode === 'takeover' && chat.workMode !== 'takeover') return false;
       if (filterMode === 'dispatch_group' && chat.chatType !== 'dispatch_group') return false;
@@ -315,10 +601,11 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
         chat.name.toLowerCase().includes(q) ||
         chat.phone.toLowerCase().includes(q) ||
         chat.lastMessageText.toLowerCase().includes(q) ||
+        (mem?.memorySummary || '').toLowerCase().includes(q) ||
         msgsText.includes(q)
       );
     });
-  }, [chats, filterMode, searchQuery, messagesByChat]);
+  }, [chats, filterMode, searchQuery, messagesByChat, contactsByPhoneKey, handoffs]);
 
   const unreadTotal = useMemo(
     () => chats.reduce((acc, c) => acc + (c.unreadCount || 0), 0),
@@ -372,13 +659,73 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
     );
   };
 
-  const handleSendAsRami = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    const text = composerText.trim();
-    if (!text || !selectedChat || isSending) return;
-    setIsSending(true);
-    setActionNotice(null);
+  const sendViaActiveChannel = async (text: string) => {
+    if (!selectedChat) return;
+    if (selectedChat.blocked || selectedChat.phone.includes('505227724')) {
+      setActionNotice('חסימה הרמטית פעילה להראל אידלסון (050-5227724) — אפס הודעות יוצאות.');
+      return;
+    }
 
+    if (connectionMode === 'local') {
+      const health = localHealth.reachable ? localHealth : await refreshLocalServerHealth();
+      if (!health.reachable || !health.isNoaReady) {
+        setActionNotice(
+          `מצב שידור "מקומי בלבד": השרת המקומי (${health.activeEndpoint}) אינו מוכן כרגע (isNoaReady=false). יש לחבר WhatsApp Web מקומי או להעביר ל-auto / cloud.`
+        );
+        return;
+      }
+      const directRes = await safeJsonFetch<{ ok?: boolean; error?: string }>(
+        `${health.activeEndpoint}/api/send`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid: selectedChat.chatId, text }),
+        },
+        3500
+      );
+      if (!directRes.ok) {
+        setActionNotice(`שליחה דרך השרת המקומי נכשלה: ${directRes.error || 'בדוק /api/send'}`);
+        return;
+      }
+      await onSendMessage({
+        chatId: selectedChat.chatId,
+        text,
+        role: 'rami',
+        senderName: operator.name,
+        source: 'שרת מקומי (/api/send)',
+      });
+      setComposerText('');
+      setActionNotice(`נשלח ישירות דרך השרת המקומי (${health.activeEndpoint}).`);
+      setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+      return;
+    }
+
+    if (connectionMode === 'auto' && localHealth.reachable && localHealth.isNoaReady) {
+      const directRes = await safeJsonFetch<{ ok?: boolean }>(
+        `${localHealth.activeEndpoint}/api/send`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid: selectedChat.chatId, text }),
+        },
+        3000
+      );
+      if (directRes.ok) {
+        await onSendMessage({
+          chatId: selectedChat.chatId,
+          text,
+          role: 'rami',
+          senderName: operator.name,
+          source: 'Auto → שרת מקומי חי',
+        });
+        setComposerText('');
+        setActionNotice(`מצב Auto: שודר ישירות דרך השרת המקומי החי (${localHealth.activeEndpoint}).`);
+        setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+        return;
+      }
+    }
+
+    // Cloud API / Vercel / Firestore + RTDB path
     const res = await onSendMessage({
       chatId: selectedChat.chatId,
       text,
@@ -387,7 +734,9 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
       source:
         selectedChat.chatType === 'dispatch_group'
           ? 'ראמי ידני · קבוצת סידור'
-          : 'ראמי ידני',
+          : connectionMode === 'cloud'
+          ? 'Cloud API · ראמי ידני'
+          : 'Auto → Cloud API / RTDB',
     });
 
     if (!res.ok && res.error) {
@@ -398,21 +747,156 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
         setActionNotice(
           res.deliveredToBridge
             ? 'נשלח ל-WhatsApp החי דרך הגשר המקומי וסומן אצל נועה (seenByNoa).'
-            : 'נשלח והועבר לתור השליחה של השרת המקומי — סומן אצל נועה (seenByNoa).'
+            : 'נשלח בערוץ הענן והועבר לתור השליחה של נועה — סומן כ-seenByNoa.'
         );
-      } else if (res.deliveredToBridge) {
-        setActionNotice('ההודעה הידנית נשלחה ישירות אל ה-WhatsApp החי דרך השרת המקומי.');
+      } else {
+        setActionNotice(
+          connectionMode === 'cloud'
+            ? 'נשלח דרך Cloud API / Vercel ונסונכרן ב-Firestore.'
+            : 'השרת המקומי לא זמין כרגע — נשלח אוטומטית דרך Cloud API (מצב Auto).'
+        );
       }
       setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
     }
+  };
+
+  const handleSendAsRami = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const text = composerText.trim();
+    if (!text || !selectedChat || isSending) return;
+    setIsSending(true);
+    setActionNotice(null);
+    await sendViaActiveChannel(text);
     setIsSending(false);
+  };
+
+  const handleSaveMemoryClick = async () => {
+    if (!selectedChat || !onSaveContactMemory) return;
+    setIsSavingMemory(true);
+    try {
+      await onSaveContactMemory({
+        phoneKey: selectedPhoneKey,
+        phone: selectedChat.phone,
+        name: selectedChat.name,
+        contextScope: memoryDraftScope,
+        statusTag: memoryDraftStatus,
+        memorySummary: memoryDraftSummary,
+        notes: memoryDraftNotes,
+        tier: selectedChat.tier,
+        comaxNumber: selectedChat.comaxNumber || '',
+        activeSite: memoryDraftSite,
+        mutedUntil:
+          memoryDraftStatus === 'muted'
+            ? selectedContactMemory?.mutedUntil || Date.now() + 3600_000
+            : 0,
+        updatedAt: new Date().toISOString(),
+      });
+      setActionNotice(`זיכרון השיחה של ${selectedChat.name} נשמר וסונכרן ל-Firestore.`);
+    } finally {
+      setIsSavingMemory(false);
+    }
+  };
+
+  const handleQuickMute = async (hours: number) => {
+    if (!selectedChat || !onSaveContactMemory) return;
+    const mutedUntil = hours > 0 ? Date.now() + hours * 3600_000 : 0;
+    const nextStatus: OperationalStatusTag = hours > 0 ? 'muted' : 'open';
+    setMemoryDraftStatus(nextStatus);
+    await onSaveContactMemory({
+      phoneKey: selectedPhoneKey,
+      phone: selectedChat.phone,
+      name: selectedChat.name,
+      contextScope: memoryDraftScope,
+      statusTag: nextStatus,
+      memorySummary: memoryDraftSummary,
+      notes: memoryDraftNotes,
+      tier: selectedChat.tier,
+      comaxNumber: selectedChat.comaxNumber || '',
+      activeSite: memoryDraftSite,
+      mutedUntil,
+      updatedAt: new Date().toISOString(),
+    });
+    await onUpdateChatSettings(selectedChat.chatId, {
+      workMode: hours > 0 ? 'takeover' : 'auto',
+    });
+    setActionNotice(
+      hours > 0
+        ? `השיחה עם ${selectedChat.name} הושתקה זמנית ל-${hours} שעות.`
+        : `ההשתקה בוטלה עבור ${selectedChat.name}.`
+    );
+  };
+
+  const handleMarkChatResolved = async () => {
+    if (!selectedChat) return;
+    setMemoryDraftStatus('done');
+    if (onSaveContactMemory) {
+      await onSaveContactMemory({
+        phoneKey: selectedPhoneKey,
+        phone: selectedChat.phone,
+        name: selectedChat.name,
+        contextScope: memoryDraftScope,
+        statusTag: 'done',
+        memorySummary: memoryDraftSummary,
+        notes: memoryDraftNotes,
+        tier: selectedChat.tier,
+        comaxNumber: selectedChat.comaxNumber || '',
+        activeSite: memoryDraftSite,
+        mutedUntil: 0,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    if (onMarkHandoffDone) {
+      await onMarkHandoffDone(selectedPhoneKey);
+    }
+    setActionNotice(`הפנייה של ${selectedChat.name} סומנה כבוצעה ונסגרה.`);
+  };
+
+  const handleOpenQuickMeeting = () => {
+    if (!selectedChat) return;
+    setMeetingDraftTitle(`פגישה עם ${selectedChat.name}`);
+    setMeetingDraftNotes(memoryDraftSummary || `קישור שיחת WhatsApp: ${selectedChat.phone}`);
+    setShowQuickMeetingModal(true);
+  };
+
+  const handleConfirmQuickMeeting = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedChat || !onQuickScheduleMeeting || isCreatingMeeting) return;
+    setIsCreatingMeeting(true);
+    try {
+      const startDate = new Date(`${meetingDraftDate}T${meetingDraftTime}:00`);
+      const endDate = new Date(startDate.getTime() + 45 * 60_000);
+      const res = await onQuickScheduleMeeting({
+        title: meetingDraftTitle.trim() || `פגישה עם ${selectedChat.name}`,
+        startIso: startDate.toISOString(),
+        endIso: endDate.toISOString(),
+        participantName: selectedChat.name,
+        contactPhoneKey: selectedPhoneKey,
+        chatId: selectedChat.chatId,
+        contextScope: memoryDraftScope,
+        notes: meetingDraftNotes,
+        syncToGoogleCalendar: meetingSyncGoogle,
+      });
+      setShowQuickMeetingModal(false);
+      setMeetingFocusBanner({
+        eventTitle: res.event.title,
+        eventTime: `${meetingDraftDate} · ${meetingDraftTime}`,
+        participantName: selectedChat.name,
+      });
+      setActionNotice(
+        res.googleNotice
+          ? `הפגישה נשמרה ב-Firestore וקישרה לשיחה (${res.googleNotice})`
+          : `הפגישה "${res.event.title}" נקבעה בהצלחה וקושרה לשיחה עם ${selectedChat.name}.`
+      );
+    } finally {
+      setIsCreatingMeeting(false);
+    }
   };
 
   const handleConnectBridgeClick = async () => {
     const clean = bridgeInputUrl.trim().replace(/\/$/, '') || 'http://localhost:3001';
     onChangeLocalBridgeUrl(clean);
     setIsBridgeSyncing(true);
-    const res = await onSyncLocalBridge(clean);
+    const res = await onSyncLocalBridge(clean, { manual: true });
     setIsBridgeSyncing(false);
     if (res.ok) {
       setActionNotice(
@@ -422,9 +906,44 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
       );
     } else {
       setActionNotice(
-        `השרת המקומי בכתובת ${clean} לא ענה כרגע — הממשק ממשיך לסנכרן דרך Firebase/ענן ללא שגיאות.`
+        `השרת המקומי בכתובת ${clean} לא ענה כרגע — הסריקה האוטומטית הושתקה למניעת שגיאות, והממשק מסתנכרן מול Firebase RTDB ו-GAS.`
       );
     }
+  };
+
+  const handleSendMediaCard = async (asset: StudioMediaAsset) => {
+    if (!selectedChat || isSending) return;
+    if (!operator.canSendManual) {
+      setActionNotice(`נחסם ע"י RBAC: לפרופיל ${operator.name} אין הרשאה לשלוח כרטיסי מדיה.`);
+      return;
+    }
+    if (selectedChat.blocked || selectedChat.phone.includes('505227724')) {
+      setActionNotice('נחסם: חסימה הרמטית פעילה להראל אידלסון (050-5227724) — אפס הודעות יוצאות.');
+      return;
+    }
+
+    setIsSending(true);
+    const cardText =
+      asset.key === 'WELCOME_CARD' || asset.key === 'NOA_HERO_COMPOSITE'
+        ? buildProMenuCardText(selectedChat.name.split(' ')[0])
+        : `🖼️ *${asset.label}*\n${asset.description}`;
+
+    const res = await onSendMessage({
+      chatId: selectedChat.chatId,
+      text: cardText,
+      role: 'rami',
+      senderName: operator.name,
+      source: `כרטיס מדיה · ${asset.badgeText}`,
+      productCard: mediaAssetToProductCard(asset),
+    });
+
+    if (res.ok) {
+      setActionNotice(`כרטיס המדיה "${asset.label}" (${asset.key}) נשלח לשיחה עם ${selectedChat.name}.`);
+      setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+    } else if (res.error) {
+      setActionNotice(res.error);
+    }
+    setIsSending(false);
   };
 
   const handleToggleGlobalReply = async () => {
@@ -529,7 +1048,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
       targetChat.phone.includes(p.phone.slice(-9))
     );
 
-    if (syncStatus.apiAvailable === false) {
+    if (!isApiAvailable() || syncStatus.apiAvailable === false) {
       if (
         targetChat.workMode === 'auto' &&
         targetChat.chatType === 'private' &&
@@ -561,7 +1080,20 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
     try {
       const chatMsgs = messagesByChat[targetChat.chatId] || [];
-      const res = await fetch('/api/simulate-chat', {
+      const simRes = await safeJsonFetch<{
+        blocked?: boolean;
+        blockReason?: string;
+        reply?: string;
+        detectedTier?: string;
+        activeStage?: string;
+        matchedSku?: string;
+        recommendedTruck?: string;
+        toolsTriggered?: Array<{ name: string; args: Record<string, unknown>; resultSummary: string; latencyMs: number }>;
+        guardrailsChecked?: Array<{ rule: string; passed: boolean; detail: string }>;
+        latencyMs?: number;
+        modelUsed?: string;
+        message?: string;
+      }>('/api/simulate-chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -586,14 +1118,13 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
           behaviorRules,
           catalogSample: catalog,
         }),
-      });
+      }, 15000);
 
-      const ct = res.headers.get('content-type') || '';
-      if (res.status === 404 || !ct.includes('application/json')) {
-        throw new Error('api_unavailable');
+      if (simRes.is404 || !simRes.ok || !simRes.data) {
+        throw new Error(simRes.error || 'api_unavailable');
       }
-      const data = await res.json();
-      if (res.ok) {
+      const data = simRes.data;
+      if (simRes.ok) {
         if (data.blocked) {
           const reasonMessages: Record<string, string> = {
             HAREL_HARD_BLOCK:
@@ -609,42 +1140,44 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
             PARALLEL_WAIT_REQUEST:
               'כתיבה מקבילית: הפונה לא ביקש עזרה ישירה מנועה — ממתין לראמי.',
           };
-          const noticeText = reasonMessages[data.blockReason] || `נחסם מענה: ${data.blockReason}`;
+          const blockCode = data.blockReason || 'BLOCKED';
+          const noticeText = reasonMessages[blockCode] || `נחסם מענה: ${blockCode}`;
           await onSendMessage({
             chatId: targetChat.chatId,
             text: noticeText,
             role: 'system',
             senderName: 'בקר runNoaUnifiedBrain',
             source:
-              data.blockReason === 'HAREL_HARD_BLOCK'
+              blockCode === 'HAREL_HARD_BLOCK'
                 ? 'חסימת מענה (הראל)'
-                : data.blockReason === 'GROUP_SILENCE'
+                : blockCode === 'GROUP_SILENCE'
                 ? 'קבוצת סידור (האזנה שקטה)'
-                : data.blockReason === 'RAMI_TAKEOVER_ACTIVE'
+                : blockCode === 'RAMI_TAKEOVER_ACTIVE'
                 ? 'השתלטות'
-                : data.blockReason === 'READ_ONLY_MONITOR'
+                : blockCode === 'READ_ONLY_MONITOR'
                 ? 'צפייה בלבד'
                 : 'מנגנון הגנה',
             blocked: true,
-            blockReason: data.blockReason,
+            blockReason: blockCode,
             trace: {
               detectedTier: data.detectedTier || targetChat.tier,
-              activeStage: data.blockReason || 'BLOCKED',
+              activeStage: blockCode,
               toolsTriggered: data.toolsTriggered || [],
               guardrailsChecked: data.guardrailsChecked || [],
               latencyMs: data.latencyMs || 15,
               modelUsed: data.modelUsed || 'deterministic-guardrail',
               blocked: true,
-              blockReason: data.blockReason,
+              blockReason: blockCode,
             },
           });
         } else if (data.reply) {
+          const replyText = data.reply;
           const matchedCard = catalog.find(
-            (c) => c.sku === data.matchedSku || data.reply.includes(c.sku)
+            (c) => c.sku === data.matchedSku || replyText.includes(c.sku)
           );
           await onSendMessage({
             chatId: targetChat.chatId,
-            text: data.reply,
+            text: replyText,
             role: 'noa',
             senderName: 'נועה AI',
             source: 'נועה AI',
@@ -732,52 +1265,76 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Top Sync, Live Simulator, Local Bridge & Global Auto-Reply Controls */}
+      {/* Top Sync, Mode Switcher (auto | local | cloud), Live Simulator & Global Auto-Reply Controls */}
       <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3 text-xs">
-            <span className="font-semibold text-slate-900">WhatsApp Canvas & Live Bridge</span>
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span className="font-bold text-slate-900">ווטסאפ ווב של נועה</span>
             <span className="text-slate-300" aria-hidden="true">|</span>
-            <span
-              className={`inline-flex items-center gap-1.5 font-medium ${
-                syncStatus.wsConnected || syncStatus.mode === 'connected_rtdb'
-                  ? 'text-emerald-700'
-                  : syncStatus.sseConnected || syncStatus.localBridgeConnected
-                  ? 'text-blue-700'
-                  : 'text-amber-700'
-              }`}
+
+            {/* Connection Mode Selector (auto | local | cloud) */}
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+              role="group"
+              aria-label="מצב חיבור ושידור"
             >
-              <Radio className="w-3.5 h-3.5" />
-              <span>
-                {syncStatus.transportLabel ||
-                  (syncStatus.wsConnected
-                    ? 'WebSocket חי (דו-כיווני)'
-                    : syncStatus.mode === 'connected_rtdb'
-                    ? 'Firebase RTDB מסונכרן חי'
-                    : syncStatus.sseConnected
-                    ? 'Real-time SSE + גיבוי RTDB פעיל'
-                    : 'מצב גשר מקומי / מטמון (ללא 404)')}
-              </span>
-            </span>
-            <span className="text-slate-300 hidden sm:inline" aria-hidden="true">·</span>
+              {(
+                [
+                  { id: 'auto', label: 'אוטומטי (Auto)', icon: <Zap className="w-3 h-3" /> },
+                  { id: 'local', label: 'שרת מקומי', icon: <Server className="w-3 h-3" /> },
+                  { id: 'cloud', label: 'ענן (Cloud API)', icon: <Cloud className="w-3 h-3" /> },
+                ] as const
+              ).map((m) => {
+                const active = connectionMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => handleConnectionModeSelect(m.id)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      active
+                        ? 'bg-[#008069] text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-white'
+                    }`}
+                  >
+                    {m.icon}
+                    <span>{m.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
             <span
-              className={`text-[11px] font-medium ${
-                syncStatus.localBridgeConnected ? 'text-emerald-700' : 'text-slate-500'
-              }`}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${activeTransportChannelLabel.cls}`}
             >
-              {syncStatus.localBridgeConnected
-                ? syncStatus.localWhatsappReady
-                  ? 'גשר מקומי: WhatsApp מחובר'
-                  : 'גשר מקומי: זמין (ממתין ל-WA)'
-                : 'גשר מקומי: המתנה לחיבור'}
+              <Radio className="w-3 h-3 shrink-0" />
+              <span>{activeTransportChannelLabel.label}</span>
             </span>
-            <span className="text-slate-300 hidden md:inline" aria-hidden="true">·</span>
-            <span className="text-slate-500 tabular-nums hidden md:inline">
-              Hot Reload #{syncStatus.hotReloadRevision}
-            </span>
+
+            <button
+              type="button"
+              onClick={() => refreshLocalServerHealth(noaPublicUrl)}
+              disabled={isCheckingLocalHealth}
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              title="בדיקת /health מול NOA_PUBLIC_URL ו-http://localhost:3001"
+            >
+              <RefreshCw className={`w-3 h-3 ${isCheckingLocalHealth ? 'animate-spin' : ''}`} />
+              <span>בדוק שרת מקומי</span>
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenCalendarTab && (
+              <button
+                type="button"
+                onClick={onOpenCalendarTab}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>יומן ראמי ({calendarEvents.length})</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleToggleGlobalReply}
@@ -794,6 +1351,19 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
 
             <button
               type="button"
+              onClick={() => setShowMediaCanvas((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                showMediaCanvas
+                  ? 'bg-[#008069] text-white border-[#008069]'
+                  : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <ImageIcon className="w-3.5 h-3.5" />
+              <span>קנבס מדיה ({STUDIO_MEDIA_ITEMS.length})</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowBridgePanel((v) => !v)}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 showBridgePanel
@@ -802,7 +1372,7 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
               }`}
             >
               <Radio className="w-3.5 h-3.5" />
-              <span>גשר שרת מקומי וזרימה חיה</span>
+              <span>גשר שרת מקומי ו-NOA_PUBLIC_URL</span>
             </button>
 
             <button
@@ -830,40 +1400,168 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
           </div>
         </div>
 
+        {connectionMode === 'local' && !localHealth.reachable && (
+          <div className="bg-rose-50 border border-rose-200 rounded-lg px-3.5 py-2 text-xs text-rose-900 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>
+                מצב שידור מקומי פעיל, אך השרת המקומי אינו מגיב בכתובת{' '}
+                <code className="font-mono font-semibold" dir="ltr">
+                  {localHealth.activeEndpoint}/health
+                </code>
+                . בדוק ש-noa_server_2.mjs פועל או עבור למצב אוטומטי (Auto).
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleConnectionModeSelect('auto')}
+              className="px-2.5 py-1 rounded-md bg-white border border-rose-300 text-rose-800 font-semibold hover:bg-rose-100 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              עבור למצב Auto
+            </button>
+          </div>
+        )}
+
         {showBridgePanel && (
           <div className="pt-3 border-t border-slate-100 grid grid-cols-1 lg:grid-cols-12 gap-3 items-center text-xs">
-            <div className="lg:col-span-5 flex flex-wrap items-center gap-2">
-              <label className="text-slate-600 font-medium whitespace-nowrap">כתובת שרת מקומי:</label>
+            <div className="lg:col-span-7 flex flex-wrap items-center gap-2">
+              <label className="text-slate-600 font-medium whitespace-nowrap">NOA_PUBLIC_URL / מקומי:</label>
               <input
                 type="text"
                 dir="ltr"
-                value={bridgeInputUrl}
-                onChange={(e) => setBridgeInputUrl(e.target.value)}
-                placeholder="http://localhost:3001"
-                className="flex-1 min-w-[180px] px-3 py-1.5 font-mono text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500"
+                value={noaPublicUrl}
+                onChange={(e) => {
+                  setNoaPublicUrl(e.target.value);
+                  setBridgeInputUrl(e.target.value);
+                }}
+                placeholder="https://tunnel.example.com או http://localhost:3001"
+                className="flex-1 min-w-[200px] px-3 py-1.5 font-mono text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500"
               />
               <button
                 type="button"
-                onClick={handleConnectBridgeClick}
-                disabled={isBridgeSyncing}
+                onClick={() => {
+                  const saved = saveNoaPublicUrl(noaPublicUrl);
+                  onChangeLocalBridgeUrl(saved);
+                  void refreshLocalServerHealth(saved);
+                  void handleConnectBridgeClick();
+                }}
+                disabled={isBridgeSyncing || isCheckingLocalHealth}
                 className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
               >
-                {isBridgeSyncing ? 'מתחבר...' : 'חבר וסנכרן עכשיו'}
+                {isBridgeSyncing || isCheckingLocalHealth ? 'בודק...' : 'שמור, בדוק וסנכרן'}
               </button>
+              {onToggleAllowLocalBridge && (
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(syncStatus.allowLocalBridge)}
+                    onChange={(e) => onToggleAllowLocalBridge(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  <span>חבר אוטומטית בטעינה</span>
+                </label>
+              )}
             </div>
 
-            <div className="lg:col-span-7 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700">
+            <div className="lg:col-span-5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700">
               <span className="font-semibold text-slate-900">
-                1. noa_server_v2.mjs (WhatsApp חי)
+                1. {localHealth.reachable ? 'שרת מקומי זמין' : 'שרת מקומי כבוי'}
               </span>
-              <span className="text-slate-400">←</span>
+              <span className="text-slate-400">·</span>
               <span className="font-semibold text-blue-700">
-                2. WebSocket + SSE + Firebase RTDB (ללא 404)
+                2. Firestore + RTDB
               </span>
-              <span className="text-slate-400">←</span>
-              <span className="font-semibold text-emerald-700">
-                3. Canvas צפייה / השתלטות / Hot Reload #{syncStatus.hotReloadRevision}
+              <span className="text-slate-400">·</span>
+              <span className="font-semibold text-emerald-700 tabular-nums">
+                גרסה #{syncStatus.hotReloadRevision}
               </span>
+            </div>
+          </div>
+        )}
+
+        {showMediaCanvas && (
+          <div className="pt-3 border-t border-slate-100 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div>
+                <span className="font-semibold text-slate-900">
+                  מאגר מדיה פעיל בסטודיו ({STUDIO_MEDIA_ITEMS.length} כרטיסים)
+                </span>
+                <span className="text-slate-500 mr-2">
+                  נרמול Drive (lh3 / uc?export=view) + GitHub Raw + נפילה בטוחה ל-Canvas מצויר
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {syncStatus.apiAvailable !== false && (
+                  <a
+                    href="/studio/canvas"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2.5 py-1 text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100"
+                  >
+                    פתח עמוד /studio/canvas ↗
+                  </a>
+                )}
+                <a
+                  href="/assets/aistudio/media_studio.mjs"
+                  download="media_studio.mjs"
+                  className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100"
+                >
+                  הורד media_studio.mjs
+                </a>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {STUDIO_MEDIA_ITEMS.map((asset) => (
+                <div
+                  key={asset.key}
+                  className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50 flex flex-col"
+                >
+                  <div className="relative h-28 bg-slate-100 overflow-hidden">
+                    <StudioCanvasImage
+                      src={asset.rawUrl}
+                      alt={asset.label}
+                      assetKey={asset.key}
+                      badgeText={asset.badgeText}
+                      accentColor={asset.accentColor}
+                      className="w-full h-28 object-cover"
+                    />
+                    <span className="absolute top-2 right-2 px-2 py-0.5 text-[10px] font-bold text-white rounded-md bg-slate-900/75">
+                      {asset.badgeText}
+                    </span>
+                  </div>
+                  <div className="p-2.5 flex-1 flex flex-col gap-1.5 text-xs bg-white">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[10px] font-semibold text-blue-700" dir="ltr">
+                        {asset.key}
+                      </span>
+                      <span className="text-[10px] text-slate-500">
+                        {asset.isDrive ? 'Drive → lh3' : 'GitHub'}
+                      </span>
+                    </div>
+                    <div className="font-semibold text-slate-900 leading-snug">{asset.label}</div>
+                    <div className="text-[11px] text-slate-500 line-clamp-2 flex-1">{asset.description}</div>
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => handleSendMediaCard(asset)}
+                        disabled={isSending || !selectedChat || !operator.canSendManual}
+                        className="px-2.5 py-1 text-[11px] font-semibold text-white bg-[#008069] rounded-md hover:bg-[#016A57] cursor-pointer disabled:opacity-50"
+                      >
+                        שלח כרטיס לשיחה
+                      </button>
+                      <a
+                        href={asset.imageUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] font-medium text-blue-700 hover:underline"
+                      >
+                        פתח מקור ↗
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}
@@ -973,6 +1671,16 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
             ) : (
               filteredChats.map((chat) => {
                 const isSelected = selectedChat?.chatId === chat.chatId;
+                const pKey = normalizePhoneKey(chat.phone || chat.chatId);
+                const mem = contactsByPhoneKey.get(pKey);
+                const isPersonal =
+                  mem?.contextScope === 'personal' ||
+                  chat.tier === 'PERSONAL_FRIENDS' ||
+                  chat.phone.includes('508861080');
+                const opStatus: OperationalStatusTag =
+                  mem?.statusTag || (chat.blocked ? 'muted' : 'open');
+                const statusBadge = STATUS_TAG_LABELS[opStatus];
+
                 return (
                   <button
                     key={chat.chatId}
@@ -988,6 +1696,8 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                           ? 'bg-emerald-100 text-emerald-800'
                           : chat.blocked
                           ? 'bg-red-100 text-red-800'
+                          : isPersonal
+                          ? 'bg-purple-100 text-purple-800'
                           : 'bg-slate-200 text-slate-700'
                       }`}
                     >
@@ -1016,10 +1726,21 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                         {chat.lastMessageText}
                       </div>
 
-                      <div className="flex items-center justify-between gap-2 text-[11px] pt-0.5">
-                        <span className="text-slate-500 truncate">
-                          {chat.lastMessageSource} · {workModeShortLabel(chat.workMode)}
-                        </span>
+                      <div className="flex items-center justify-between gap-1.5 text-[10px] pt-0.5">
+                        <div className="flex items-center gap-1 min-w-0 truncate">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border font-semibold shrink-0 ${
+                              isPersonal
+                                ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                : 'bg-slate-50 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {isPersonal ? 'אישי' : 'עסקי'}
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded border font-semibold shrink-0 ${statusBadge.cls}`}>
+                            {statusBadge.label}
+                          </span>
+                        </div>
                         {chat.unreadCount > 0 && (
                           <span className="px-1.5 py-0.5 text-[10px] font-bold bg-[#25D366] text-white rounded-md tabular-nums shrink-0">
                             {chat.unreadCount}
@@ -1134,6 +1855,30 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                     </select>
                   )}
                 </div>
+
+                {meetingFocusBanner && (
+                  <div className="px-3 py-2 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Calendar className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <div className="truncate">
+                        <span className="font-bold">מיקוד פגישת יומן: </span>
+                        <span>{meetingFocusBanner.eventTitle}</span>
+                        {meetingFocusBanner.eventTime && (
+                          <span className="text-indigo-700 font-mono mr-2">
+                            ({meetingFocusBanner.eventTime})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setMeetingFocusBanner(null)}
+                      className="text-[11px] font-semibold text-indigo-700 hover:text-indigo-950 cursor-pointer"
+                    >
+                      הסתר
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Scrollable WhatsApp Canvas Stream (#EFEAE2 authentic warm light WhatsApp surface) */}
@@ -1289,15 +2034,65 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
                             {renderWhatsAppFormattedText(msg.text)}
                           </div>
 
+                          {/* Voice Note Transcription */}
+                          {msg.meta.audioTranscript && (
+                            <div className="mt-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] space-y-1">
+                              <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                                <Mic className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                <span>תמלול הודעה קולית</span>
+                              </div>
+                              <div className="text-slate-700 leading-relaxed">
+                                {msg.meta.audioTranscript}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Image Attachment & Vision Analysis */}
+                          {(msg.meta.mediaUrl || msg.meta.imageAnalysis) && (
+                            <div className="mt-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] space-y-2">
+                              {msg.meta.mediaUrl && (
+                                <StudioCanvasImage
+                                  src={msg.meta.mediaUrl}
+                                  alt="קובץ מדיה בשיחה"
+                                  assetKey={msg.id}
+                                  badgeText="מדיה"
+                                  className="w-full max-h-44 rounded-md object-cover border border-slate-200"
+                                />
+                              )}
+                              {msg.meta.imageAnalysis && (
+                                <div className="text-slate-700">
+                                  <span className="font-semibold text-slate-900">פענוח תמונה: </span>
+                                  {msg.meta.imageAnalysis}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Google Maps Link */}
+                          {msg.meta.mapsUrl && (
+                            <div className="mt-2">
+                              <a
+                                href={msg.meta.mapsUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-semibold hover:bg-blue-100"
+                              >
+                                <MapPin className="w-3.5 h-3.5 shrink-0" />
+                                <span>פתח מיקום לקוח במפות Google ↗</span>
+                              </a>
+                            </div>
+                          )}
+
                           {/* Optional Media Product Card inside WhatsApp Bubble */}
                           {msg.productCard && (
                             <div className="mt-2.5 p-2.5 bg-white border border-slate-200 rounded-lg space-y-2">
                               <div className="flex items-start gap-2.5">
                                 {msg.productCard.imageUrl ? (
-                                  <img
+                                  <StudioCanvasImage
                                     src={msg.productCard.imageUrl}
                                     alt={msg.productCard.name}
-                                    referrerPolicy="no-referrer"
+                                    assetKey={msg.productCard.sku}
+                                    badgeText={msg.productCard.category}
                                     className="w-16 h-16 rounded-md object-cover border border-slate-200 shrink-0"
                                   />
                                 ) : (
@@ -1465,144 +2260,492 @@ export const WhatsAppLiveCanvas: React.FC<WhatsAppLiveCanvasProps> = ({
           )}
         </section>
 
-        {/* Right/End: Live Brain Trace & Guardrails Inspector */}
+        {/* Left (RTL end): Live Caller Memory, Mute, Resolve, Meetings & Brain Trace */}
         <aside className="xl:col-span-3 bg-white border border-slate-200 rounded-xl flex flex-col h-[720px] overflow-hidden">
-          <div className="px-4 py-3.5 border-b border-slate-100 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Cpu className="w-4 h-4 text-blue-600 shrink-0" />
-              <h3 className="text-xs font-semibold text-slate-900">
-                ניטור מוח מרכזי וכללים
-              </h3>
+          <div className="px-3.5 py-2.5 border-b border-slate-100 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg w-full">
+              <button
+                type="button"
+                onClick={() => setInspectorTab('memory')}
+                className={`flex-1 py-1.5 px-2 text-[11px] font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  inspectorTab === 'memory'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                זיכרון, השתקה ויומן
+              </button>
+              <button
+                type="button"
+                onClick={() => setInspectorTab('brain')}
+                className={`flex-1 py-1.5 px-2 text-[11px] font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  inspectorTab === 'brain'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Brain Trace וכללים
+              </button>
             </div>
-            <span className="text-[11px] font-mono text-slate-400">noa_central_brain</span>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
-            {selectedChat && (
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
-                <div className="flex items-center gap-1.5 font-semibold text-slate-900">
-                  <User className="w-3.5 h-3.5 text-blue-600" />
-                  <span>פרופיל שיחה פעיל</span>
-                </div>
-                <div className="text-slate-700">סיווג: {selectedChat.tier}</div>
-                {selectedChat.comaxNumber && (
-                  <div className="font-mono text-slate-600 tabular-nums">
-                    קומקס: #{selectedChat.comaxNumber}
-                  </div>
-                )}
-                {selectedChat.activeSite && (
-                  <div className="text-slate-600">אתר: {selectedChat.activeSite}</div>
-                )}
-                {selectedChat.notes && (
-                  <div className="text-[11px] text-slate-500 pt-1 border-t border-slate-200/70">
-                    {selectedChat.notes}
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                <span>בדיקות הגנה ומצב נועה</span>
-              </div>
-
-              <div className="space-y-1.5 text-[11px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-600">מצב שיחה:</span>
-                  <span className="font-semibold text-slate-900">
-                    {selectedChat ? workModeShortLabel(selectedChat.workMode) : '-'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-600">חסימת הראל (050-5227724):</span>
-                  <span className="text-emerald-700 font-semibold">אכיפה פעילה</span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-600">שקט בקבוצות (@g.us):</span>
-                  <span className="text-emerald-700 font-semibold">אכיפה פעילה</span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-600">כללים מופעלים מהענן:</span>
-                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                    {behaviorRules.filter((r) => r.enabled).length}/{behaviorRules.length}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {latestTrace ? (
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 text-xs">
+            {inspectorTab === 'memory' && selectedChat ? (
               <>
-                {latestTrace.recommendedTruck && latestTrace.recommendedTruck !== 'none' && (
-                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg space-y-1">
-                    <div className="flex items-center gap-1.5 font-semibold text-emerald-900">
-                      <Truck className="w-3.5 h-3.5" />
-                      <span>שיבוץ משאית מומלץ</span>
+                {/* Caller Context Separation (Business vs Personal) + Status Tag */}
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                      <User className="w-3.5 h-3.5 text-blue-600" />
+                      <span>זיכרון איש קשר (Firestore)</span>
                     </div>
-                    <div className="text-emerald-800">
-                      {latestTrace.recommendedTruck === 'hachmat'
-                        ? 'חכמת — מרצדס מנוף 615-41-002 (מ 572)'
-                        : 'עלי — איסוזו פלטה 651-51-701'}
-                    </div>
+                    <span className="font-mono text-[10px] text-slate-500" dir="ltr">
+                      {selectedPhoneKey}
+                    </span>
                   </div>
-                )}
 
-                <div className="space-y-2">
-                  <div className="font-semibold text-slate-800">
-                    כלים שהופעלו ({latestTrace.toolsTriggered.length})
+                  {/* Business vs Personal Hard Separation */}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setMemoryDraftScope('business')}
+                      className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-md border text-[11px] font-semibold cursor-pointer ${
+                        memoryDraftScope === 'business'
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Briefcase className="w-3 h-3" />
+                      <span>הקשר עסקי</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMemoryDraftScope('personal')}
+                      className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-md border text-[11px] font-semibold cursor-pointer ${
+                        memoryDraftScope === 'personal'
+                          ? 'bg-purple-600 text-white border-purple-600'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Heart className="w-3 h-3" />
+                      <span>אישי / משפחתי</span>
+                    </button>
                   </div>
-                  {latestTrace.toolsTriggered.length === 0 ? (
-                    <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-500">
-                      אין הפעלת כלים בהודעה זו.
+
+                  {/* Operational Status Tag */}
+                  <div>
+                    <label className="block text-[11px] text-slate-600 font-medium mb-1">
+                      סטטוס טיפול בשיחה
+                    </label>
+                    <select
+                      value={memoryDraftStatus}
+                      onChange={(e) => setMemoryDraftStatus(e.target.value as OperationalStatusTag)}
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="open">פתוח</option>
+                      <option value="handoff_to_rami">הועבר לראמי</option>
+                      <option value="done">בוצע / טופל</option>
+                      <option value="muted">מושתק</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-600 font-medium mb-1">
+                      אתר / סניף פעיל
+                    </label>
+                    <input
+                      type="text"
+                      value={memoryDraftSite}
+                      onChange={(e) => setMemoryDraftSite(e.target.value)}
+                      placeholder="לדוגמה: העוגב 15, קרני שומרון"
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-600 font-medium mb-1">
+                      סיכום זיכרון למוח נועה
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={memoryDraftSummary}
+                      onChange={(e) => setMemoryDraftSummary(e.target.value)}
+                      placeholder="העדפות משאית, קומקס, כללי חסימה או תזכורות..."
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 resize-y"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-600 font-medium mb-1">
+                      הערות פנימיות לראמי
+                    </label>
+                    <input
+                      type="text"
+                      value={memoryDraftNotes}
+                      onChange={(e) => setMemoryDraftNotes(e.target.value)}
+                      placeholder="הערה קצרה לצוות..."
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleSaveMemoryClick}
+                    disabled={isSavingMemory}
+                    className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{isSavingMemory ? 'שומר...' : 'שמור זיכרון שיחה'}</span>
+                  </button>
+                </div>
+
+                {/* Quick Actions: Temporary Mute & Mark Done */}
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                  <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                    <BellOff className="w-3.5 h-3.5 text-amber-600" />
+                    <span>השתקה זמנית וסגירת פנייה</span>
+                  </div>
+
+                  {selectedContactMemory?.mutedUntil &&
+                    selectedContactMemory.mutedUntil > Date.now() && (
+                      <div className="p-2 rounded bg-rose-50 border border-rose-200 text-[11px] text-rose-800 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          מושתק עד{' '}
+                          {selectedContactMemory.mutedUntil > 9000000000000
+                            ? 'חסימה קבועה'
+                            : new Date(selectedContactMemory.mutedUntil).toLocaleString('he-IL', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                day: '2-digit',
+                                month: '2-digit',
+                              })}
+                        </span>
+                      </div>
+                    )}
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleQuickMute(1)}
+                      className="py-1.5 px-2 rounded-md border border-slate-200 bg-white hover:bg-amber-50 text-[11px] font-medium text-slate-700 cursor-pointer"
+                    >
+                      השתק שעה
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickMute(24)}
+                      className="py-1.5 px-2 rounded-md border border-slate-200 bg-white hover:bg-amber-50 text-[11px] font-medium text-slate-700 cursor-pointer"
+                    >
+                      השתק 24ש׳
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickMute(0)}
+                      className="py-1.5 px-2 rounded-md border border-slate-200 bg-white hover:bg-emerald-50 text-[11px] font-medium text-slate-700 cursor-pointer"
+                    >
+                      בטל השתקה
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleMarkChatResolved}
+                    className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>סמן פנייה כטופלה / בוצע</span>
+                  </button>
+                </div>
+
+                {/* Linked Calendar Meetings & Quick Meeting Scheduler */}
+                <div className="p-3 bg-indigo-50/60 border border-indigo-200 rounded-lg space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-indigo-950 flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>פגישות יומן ראמי ({selectedChatMeetings.length})</span>
+                    </div>
+                    {onQuickScheduleMeeting && (
+                      <button
+                        type="button"
+                        onClick={handleOpenQuickMeeting}
+                        className="px-2 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        + קבע פגישה
+                      </button>
+                    )}
+                  </div>
+
+                  {selectedChatMeetings.length === 0 ? (
+                    <div className="text-[11px] text-indigo-800/80">
+                      אין פגישות מתוכננות המקושרות עדיין לשיחה זו.
                     </div>
                   ) : (
-                    latestTrace.toolsTriggered.map((t, idx) => (
-                      <div
-                        key={`${t.name}-${idx}`}
-                        className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1 text-[11px]"
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="font-mono font-semibold text-blue-700" dir="ltr">
-                            {t.name}
-                          </span>
-                          <span className="font-mono text-slate-400 tabular-nums">{t.latencyMs}ms</span>
+                    <div className="space-y-1.5">
+                      {selectedChatMeetings.map((ev) => (
+                        <div
+                          key={ev.id}
+                          className="p-2 bg-white border border-indigo-200 rounded-md space-y-0.5 text-[11px]"
+                        >
+                          <div className="font-semibold text-slate-900">{ev.title}</div>
+                          <div className="text-indigo-700 font-mono tabular-nums">
+                            {new Date(ev.startIso).toLocaleString('he-IL', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
+                          {ev.notes && (
+                            <div className="text-slate-500 line-clamp-2">{ev.notes}</div>
+                          )}
                         </div>
-                        <div className="text-slate-700">{t.resultSummary}</div>
-                      </div>
-                    ))
+                      ))}
+                    </div>
                   )}
                 </div>
+              </>
+            ) : (
+              <>
+                {selectedChat && (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                      <User className="w-3.5 h-3.5 text-blue-600" />
+                      <span>פרופיל שיחה פעיל</span>
+                    </div>
+                    <div className="text-slate-700">סיווג: {selectedChat.tier}</div>
+                    {selectedChat.comaxNumber && (
+                      <div className="font-mono text-slate-600 tabular-nums">
+                        קומקס: #{selectedChat.comaxNumber}
+                      </div>
+                    )}
+                    {selectedChat.activeSite && (
+                      <div className="text-slate-600">אתר: {selectedChat.activeSite}</div>
+                    )}
+                    {selectedChat.notes && (
+                      <div className="text-[11px] text-slate-500 pt-1 border-t border-slate-200/70">
+                        {selectedChat.notes}
+                      </div>
+                    )}
+                  </div>
+                )}
 
-                {latestTrace.guardrailsChecked.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="font-semibold text-slate-800">אימות חוקי ברזל</div>
-                    {latestTrace.guardrailsChecked.map((g, i) => (
-                      <div
-                        key={i}
-                        className="p-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] flex items-start gap-2"
-                      >
-                        <AlertTriangle
-                          className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
-                            g.passed ? 'text-emerald-600' : 'text-red-600'
-                          }`}
-                        />
-                        <div>
-                          <div className="font-medium text-slate-900">{g.rule}</div>
-                          <div className="text-slate-500">{g.detail}</div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                  <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>בדיקות הגנה ומצב נועה</span>
+                  </div>
+
+                  <div className="space-y-1.5 text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600">מצב שיחה:</span>
+                      <span className="font-semibold text-slate-900">
+                        {selectedChat ? workModeShortLabel(selectedChat.workMode) : '-'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600">חסימת הראל (050-5227724):</span>
+                      <span className="text-emerald-700 font-semibold">אכיפה פעילה</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600">שקט בקבוצות (@g.us):</span>
+                      <span className="text-emerald-700 font-semibold">אכיפה פעילה</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600">כללים מופעלים מהענן:</span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                        {behaviorRules.filter((r) => r.enabled).length}/{behaviorRules.length}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {latestTrace ? (
+                  <>
+                    {latestTrace.recommendedTruck && latestTrace.recommendedTruck !== 'none' && (
+                      <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg space-y-1">
+                        <div className="flex items-center gap-1.5 font-semibold text-emerald-900">
+                          <Truck className="w-3.5 h-3.5" />
+                          <span>שיבוץ משאית מומלץ</span>
+                        </div>
+                        <div className="text-emerald-800">
+                          {latestTrace.recommendedTruck === 'hachmat'
+                            ? 'חכמת — מרצדס מנוף 615-41-002 (מ 572)'
+                            : 'עלי — איסוזו פלטה 651-51-701'}
                         </div>
                       </div>
-                    ))}
+                    )}
+
+                    <div className="space-y-2">
+                      <div className="font-semibold text-slate-800">
+                        כלים שהופעלו ({latestTrace.toolsTriggered.length})
+                      </div>
+                      {latestTrace.toolsTriggered.length === 0 ? (
+                        <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-500">
+                          אין הפעלת כלים בהודעה זו.
+                        </div>
+                      ) : (
+                        latestTrace.toolsTriggered.map((t, idx) => (
+                          <div
+                            key={`${t.name}-${idx}`}
+                            className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1 text-[11px]"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-mono font-semibold text-blue-700" dir="ltr">
+                                {t.name}
+                              </span>
+                              <span className="font-mono text-slate-400 tabular-nums">{t.latencyMs}ms</span>
+                            </div>
+                            <div className="text-slate-700">{t.resultSummary}</div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    {latestTrace.guardrailsChecked.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="font-semibold text-slate-800">אימות חוקי ברזל</div>
+                        {latestTrace.guardrailsChecked.map((g, i) => (
+                          <div
+                            key={i}
+                            className="p-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] flex items-start gap-2"
+                          >
+                            <AlertTriangle
+                              className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                                g.passed ? 'text-emerald-600' : 'text-red-600'
+                              }`}
+                            />
+                            <div>
+                              <div className="font-medium text-slate-900">{g.rule}</div>
+                              <div className="text-slate-500">{g.detail}</div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-500">
+                    בחר שיחה עם מענה מוח מרכזי או סמלץ הודעה כדי לראות פירוט כלים בזמן אמת.
                   </div>
                 )}
               </>
-            ) : (
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-[11px] text-slate-500">
-                בחר שיחה עם מענה מוח מרכזי או סמלץ הודעה כדי לראות פירוט כלים בזמן אמת.
-              </div>
             )}
           </div>
         </aside>
       </div>
+
+      {/* Confirmation Modal for Quick Meeting Creation from Chat */}
+      {showQuickMeetingModal && selectedChat && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleConfirmQuickMeeting}
+            className="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-md w-full p-5 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Calendar className="w-5 h-5 text-indigo-600" />
+                <h3 className="text-sm font-bold text-slate-900">
+                  אישור קביעת פגישה ביומן ראמי
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowQuickMeetingModal(false)}
+                className="text-slate-500 hover:text-slate-900 font-semibold cursor-pointer"
+              >
+                ביטול
+              </button>
+            </div>
+
+            <div className="p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-950 space-y-1">
+              <div>
+                <strong>משתתף / שיחה מקושרת:</strong> {selectedChat.name} ({selectedPhoneKey})
+              </div>
+              <div className="text-[11px] text-indigo-800">
+                יומן יעד: rami.msarwa1@gmail.com + שמירה מסונכרנת ב-Firestore
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">כותרת הפגישה</label>
+                <input
+                  type="text"
+                  required
+                  value={meetingDraftTitle}
+                  onChange={(e) => setMeetingDraftTitle(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">תאריך</label>
+                  <input
+                    type="date"
+                    required
+                    value={meetingDraftDate}
+                    onChange={(e) => setMeetingDraftDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">שעה</label>
+                  <input
+                    type="time"
+                    required
+                    value={meetingDraftTime}
+                    onChange={(e) => setMeetingDraftTime(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">הערות ומיקום</label>
+                <textarea
+                  rows={2}
+                  value={meetingDraftNotes}
+                  onChange={(e) => setMeetingDraftNotes(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={meetingSyncGoogle}
+                  onChange={(e) => setMeetingSyncGoogle(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600"
+                />
+                <span>שדר ישירות ל-Google Calendar (rami.msarwa1@gmail.com)</span>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowQuickMeetingModal(false)}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 text-slate-700 font-semibold hover:bg-slate-50 cursor-pointer"
+              >
+                ביטול
+              </button>
+              <button
+                type="submit"
+                disabled={isCreatingMeeting}
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {isCreatingMeeting ? 'קובע פגישה...' : 'אשר וקבע פגישה'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

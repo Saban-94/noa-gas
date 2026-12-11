@@ -11,6 +11,7 @@ import {
   Shield,
   Sliders,
   Trash2,
+  Wrench,
   Zap,
 } from 'lucide-react';
 import type {
@@ -25,6 +26,7 @@ import type {
   SyntaxValidationResult,
 } from '../types/studio';
 import { ServerCodeCanvas } from './ServerCodeCanvas';
+import { DynamicToolsStudio, type LiveToolTestResult } from './DynamicToolsStudio';
 
 interface CloudEditorAndToolsStudioProps {
   tools: ServerToolDef[];
@@ -64,9 +66,13 @@ interface CloudEditorAndToolsStudioProps {
   onResetModuleCode: (id: string) => void;
   onSaveTool: (tool: ServerToolDef) => void;
   onDeleteTool: (id: string) => void;
+  onTestTool: (
+    tool: ServerToolDef,
+    args: Record<string, unknown>
+  ) => Promise<LiveToolTestResult>;
 }
 
-type StudioSubView = 'cloud_editor' | 'versions' | 'server_code';
+type StudioSubView = 'dynamic_tools' | 'cloud_editor' | 'versions' | 'server_code';
 
 export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps> = ({
   tools,
@@ -102,8 +108,9 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
   onResetModuleCode,
   onSaveTool,
   onDeleteTool,
+  onTestTool,
 }) => {
-  const [subView, setSubView] = useState<StudioSubView>('cloud_editor');
+  const [subView, setSubView] = useState<StudioSubView>('dynamic_tools');
   const [diffSummary, setDiffSummary] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [liveAutoSync, setLiveAutoSync] = useState(false);
@@ -213,6 +220,19 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => setSubView('dynamic_tools')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                subView === 'dynamic_tools'
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <Wrench className="w-3.5 h-3.5" />
+              <span>עורך כלים דינמי ושרת ({tools.length})</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSubView('cloud_editor')}
               className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 subView === 'cloud_editor'
@@ -319,6 +339,32 @@ export const CloudEditorAndToolsStudio: React.FC<CloudEditorAndToolsStudioProps>
           </div>
         )}
       </section>
+
+      {/* Sub-view 0: Dynamic Tools & Server UI/UX */}
+      {subView === 'dynamic_tools' && (
+        <DynamicToolsStudio
+          tools={tools}
+          operator={operator}
+          loadedFileName={loadedFileName}
+          validation={validation}
+          onSaveTool={onSaveTool}
+          onDeleteTool={onDeleteTool}
+          onLoadAttachedServerFile={onLoadAttachedServerFile}
+          onDownloadFull={onDownloadFull}
+          onOpenServerCode={() => setSubView('server_code')}
+          onSaveToCloud={async (summary) => {
+            const res = await onSaveToCloud(summary);
+            if (res.ok) {
+              setCloudBanner({
+                ok: true,
+                text: `נשמר בענן ובוצע Hot Reload (#${res.hotReloadRevision || syncStatus.hotReloadRevision}) בהצלחה!`,
+              });
+            }
+            return res.ok;
+          }}
+          onTestTool={onTestTool}
+        />
+      )}
 
       {/* Sub-view 1: Cloud Editor (Behavior Rules + Prompt v7.1 + Parallel Default + Tools Summary) */}
       {subView === 'cloud_editor' && (

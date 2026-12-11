@@ -8,6 +8,11 @@ import * as esbuild from 'esbuild';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  STUDIO_MEDIA_DEFAULTS,
+  normalizeMediaRows,
+  buildStudioCanvasHtml,
+} from './public/assets/aistudio/media_studio.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -164,6 +169,13 @@ import {
   INITIAL_FIREBASE_MESSAGES,
   INITIAL_TOOLS,
 } from './src/data/initialServerData';
+import {
+  DEFAULT_NOA_LIVE_CONFIG,
+  INITIAL_CALENDAR_EVENTS,
+  INITIAL_CONTACT_MEMORIES,
+  INITIAL_HANDOFF_INQUIRIES,
+  INITIAL_NOA_TASKS,
+} from './src/data/noaServer2Defaults';
 import type {
   BehaviorRuleDef,
   CloudConfigPayload,
@@ -171,13 +183,97 @@ import type {
   FirebaseChatRecord,
   FirebaseMessageRecord,
   FirebaseSyncStatus,
+  HandoffInquiry,
+  NoaLiveConfig,
+  NoaTaskRecord,
   OutboxDispatchItem,
+  RamiCalendarEvent,
   RealtimeAlertItem,
   ServerToolDef,
+  WhatsappContactMemory,
 } from './src/types/studio';
 
 const CLOUD_STATE_DIR = path.join(__dirname, '.data');
 const CLOUD_STATE_FILE = path.join(CLOUD_STATE_DIR, 'noa-cloud-state.json');
+const NOA_DYNAMIC_CONFIG_FILE = path.join(CLOUD_STATE_DIR, 'noa-dynamic-config.json');
+const NOA_WORKSPACE_OPS_FILE = path.join(CLOUD_STATE_DIR, 'noa-workspace-ops.json');
+
+interface ServerWorkspaceOpsState {
+  contacts: WhatsappContactMemory[];
+  handoffs: HandoffInquiry[];
+  tasks: NoaTaskRecord[];
+  calendarEvents: RamiCalendarEvent[];
+  updatedAt: string;
+}
+
+function loadNoaDynamicConfig(): NoaLiveConfig {
+  try {
+    if (fs.existsSync(NOA_DYNAMIC_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(NOA_DYNAMIC_CONFIG_FILE, 'utf8')) as Partial<NoaLiveConfig>;
+      return {
+        ...DEFAULT_NOA_LIVE_CONFIG,
+        ...parsed,
+        menuConfig: { ...DEFAULT_NOA_LIVE_CONFIG.menuConfig, ...(parsed.menuConfig || {}) },
+        routingConfig: { ...DEFAULT_NOA_LIVE_CONFIG.routingConfig, ...(parsed.routingConfig || {}) },
+        mediaPool: Array.isArray(parsed.mediaPool) ? parsed.mediaPool : DEFAULT_NOA_LIVE_CONFIG.mediaPool,
+        toolsConfig: Array.isArray(parsed.toolsConfig) ? parsed.toolsConfig : DEFAULT_NOA_LIVE_CONFIG.toolsConfig,
+        tasks: Array.isArray(parsed.tasks) ? parsed.tasks : DEFAULT_NOA_LIVE_CONFIG.tasks,
+      };
+    }
+  } catch {}
+  return JSON.parse(JSON.stringify(DEFAULT_NOA_LIVE_CONFIG)) as NoaLiveConfig;
+}
+
+function persistNoaDynamicConfig(cfg: NoaLiveConfig) {
+  try {
+    if (!fs.existsSync(CLOUD_STATE_DIR)) fs.mkdirSync(CLOUD_STATE_DIR, { recursive: true });
+    fs.writeFileSync(NOA_DYNAMIC_CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
+  } catch {}
+}
+
+function loadWorkspaceOpsState(): ServerWorkspaceOpsState {
+  try {
+    if (fs.existsSync(NOA_WORKSPACE_OPS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(NOA_WORKSPACE_OPS_FILE, 'utf8')) as Partial<ServerWorkspaceOpsState>;
+      return {
+        contacts: Array.isArray(parsed.contacts) ? parsed.contacts : INITIAL_CONTACT_MEMORIES,
+        handoffs: Array.isArray(parsed.handoffs) ? parsed.handoffs : INITIAL_HANDOFF_INQUIRIES,
+        tasks: Array.isArray(parsed.tasks) ? parsed.tasks : INITIAL_NOA_TASKS,
+        calendarEvents: Array.isArray(parsed.calendarEvents) ? parsed.calendarEvents : INITIAL_CALENDAR_EVENTS,
+        updatedAt: parsed.updatedAt || new Date().toISOString(),
+      };
+    }
+  } catch {}
+  return {
+    contacts: JSON.parse(JSON.stringify(INITIAL_CONTACT_MEMORIES)),
+    handoffs: JSON.parse(JSON.stringify(INITIAL_HANDOFF_INQUIRIES)),
+    tasks: JSON.parse(JSON.stringify(INITIAL_NOA_TASKS)),
+    calendarEvents: JSON.parse(JSON.stringify(INITIAL_CALENDAR_EVENTS)),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function persistWorkspaceOpsState(ops: ServerWorkspaceOpsState) {
+  try {
+    if (!fs.existsSync(CLOUD_STATE_DIR)) fs.mkdirSync(CLOUD_STATE_DIR, { recursive: true });
+    fs.writeFileSync(NOA_WORKSPACE_OPS_FILE, JSON.stringify(ops, null, 2), 'utf8');
+  } catch {}
+}
+
+function isSafeHealthTargetUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    // Block cloud metadata & link-local endpoints while allowing explicit localhost bridge (:3001) or public HTTPS tunnel
+    if (host === '169.254.169.254' || host === 'metadata.google.internal' || host.startsWith('169.254.')) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const ALLOWED_ADMIN_SUFFIXES = ['508860896', '508861080', '508801080'];
 const VIEW_ONLY_ADMIN_SUFFIXES = ['505227724'];
@@ -823,17 +919,31 @@ async function startServer() {
     }
   });
 
-  // 1b. Fetch attached noa_server_2_988b76d9.mjs so user can load & test Auto-Repair in 1 click
+  // 1b. Fetch attached noa_server_v2_3.mjs (gemini-code-1796892618665_b7e9b839.js) for live dynamic tool & code editing
   app.get('/api/attached-server-file', (_req, res) => {
-    const filePath = path.join(__dirname, 'public', 'assets', 'aistudio', 'noa_server_2_988b76d9.mjs');
+    const candidates = [
+      {
+        filePath: path.join(__dirname, 'public', 'assets', 'aistudio', 'gemini-code-1796892618665_b7e9b839.js'),
+        fileName: 'noa_server_v2_3.mjs',
+      },
+      {
+        filePath: path.join(__dirname, 'public', 'assets', 'aistudio', 'noa_server_v2_3_4f8844e1.mjs'),
+        fileName: 'noa_server_v2_3.mjs',
+      },
+      {
+        filePath: path.join(__dirname, 'public', 'assets', 'aistudio', 'noa_server_2_988b76d9.mjs'),
+        fileName: 'noa_server_2_988b76d9.mjs',
+      },
+    ];
     try {
-      if (!fs.existsSync(filePath)) {
+      const found = candidates.find((c) => fs.existsSync(c.filePath));
+      if (!found) {
         return res.status(404).json({ ok: false, error: 'הקובץ המצורף לא נמצא בדיסק' });
       }
-      const content = fs.readFileSync(filePath, 'utf8');
+      const content = fs.readFileSync(found.filePath, 'utf8');
       return res.json({
         ok: true,
-        fileName: 'noa_server_2_988b76d9.mjs',
+        fileName: found.fileName,
         content,
       });
     } catch (err: unknown) {
@@ -1914,21 +2024,237 @@ async function startServer() {
     }
   });
 
-  // 9. Download Complete Rebuilt noa_server_v2.mjs
+  // 9. Download Complete Rebuilt noa_server_v2_3.mjs
   app.get('/api/server-v2-download', (_req, res) => {
-    const serverV2Path = path.join(__dirname, 'public', 'assets', 'aistudio', 'noa_server_v2.mjs');
+    const candidates = [
+      path.join(__dirname, 'public', 'assets', 'aistudio', 'gemini-code-1796892618665_b7e9b839.js'),
+      path.join(__dirname, 'public', 'assets', 'aistudio', 'noa_server_v2.mjs'),
+    ];
     try {
-      if (!fs.existsSync(serverV2Path)) {
-        return res.status(404).json({ ok: false, error: 'noa_server_v2.mjs not found' });
+      const targetPath = candidates.find((p) => fs.existsSync(p));
+      if (!targetPath) {
+        return res.status(404).json({ ok: false, error: 'noa_server_v2_3.mjs not found' });
       }
-      const content = fs.readFileSync(serverV2Path, 'utf8');
+      const content = fs.readFileSync(targetPath, 'utf8');
       res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="noa_server_v2.mjs"');
+      res.setHeader('Content-Disposition', 'attachment; filename="noa_server_v2_3.mjs"');
       return res.send(content);
     } catch (err: unknown) {
       return res.status(500).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to read noa_server_v2.mjs',
+        error: err instanceof Error ? err.message : 'Failed to read noa_server_v2_3.mjs',
+      });
+    }
+  });
+
+  // 9b. Visual Media Studio Canvas & Normalized Media API
+  app.get('/api/studio/media', async (_req, res) => {
+    const items = normalizeMediaRows(STUDIO_MEDIA_DEFAULTS);
+    return res.json({ ok: true, count: items.length, items });
+  });
+
+  app.get('/studio/canvas', async (_req, res) => {
+    const items = normalizeMediaRows(STUDIO_MEDIA_DEFAULTS);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(buildStudioCanvasHtml(items));
+  });
+
+  app.get('/api/media-studio-download', (_req, res) => {
+    const mediaPath = path.join(__dirname, 'public', 'assets', 'aistudio', 'media_studio.mjs');
+    try {
+      if (!fs.existsSync(mediaPath)) {
+        return res.status(404).json({ ok: false, error: 'media_studio.mjs not found' });
+      }
+      const content = fs.readFileSync(mediaPath, 'utf8');
+      res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="media_studio.mjs"');
+      return res.send(content);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to read media_studio.mjs',
+      });
+    }
+  });
+
+  // 10. Dynamic Noa Server LIVE_CONFIG & Ops Sync (/api/noa/*)
+  let noaDynamicConfig: NoaLiveConfig = loadNoaDynamicConfig();
+  let workspaceOpsState: ServerWorkspaceOpsState = loadWorkspaceOpsState();
+
+  const isAuthorizedNoaPull = (req: express.Request): boolean => {
+    const secret = String(process.env.NOA_SERVER_SECRET || '').trim();
+    if (!secret) return true;
+    const authHeader = String(req.headers.authorization || '');
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const querySecret = typeof req.query.secret === 'string' ? req.query.secret.trim() : '';
+    return bearer === secret || querySecret === secret;
+  };
+
+  app.get('/api/noa/config', (req, res) => {
+    if (!isAuthorizedNoaPull(req)) {
+      return res.status(401).json({ ok: false, error: 'UNAUTHORIZED_NOA_SECRET' });
+    }
+    const secretConfigured = Boolean(String(process.env.NOA_SERVER_SECRET || '').trim());
+    return res.json({
+      ok: true,
+      configId: String(req.query.configId || 'noa_server_main'),
+      secretProtected: secretConfigured,
+      noaPublicUrl: process.env.NOA_PUBLIC_URL || 'http://localhost:3001',
+      config: noaDynamicConfig,
+    });
+  });
+
+  app.put('/api/noa/config', async (req, res) => {
+    const { config, operatorPhone } = req.body || {};
+    if (operatorPhone && !isRamiAuthorized(String(operatorPhone))) {
+      return res.status(403).json({
+        ok: false,
+        error: 'RBAC_FORBIDDEN',
+        message: 'רק ראמי מורשה לעדכן קונפיגורציה דינאמית של השרת.',
+      });
+    }
+    if (!config || typeof config !== 'object') {
+      return res.status(400).json({ ok: false, error: 'INVALID_CONFIG_PAYLOAD' });
+    }
+
+    const incoming = config as Partial<NoaLiveConfig>;
+    // Enforce Harel hard-block invariant unconditionally
+    const harelMerged = Array.from(
+      new Set([
+        '972505227724',
+        '0505227724',
+        ...(Array.isArray(incoming.routingConfig?.harelPhones) ? incoming.routingConfig.harelPhones : []),
+      ])
+    ).slice(0, 20);
+
+    noaDynamicConfig = {
+      ...noaDynamicConfig,
+      ...incoming,
+      version: Math.max(Number(incoming.version || noaDynamicConfig.version) + 1, noaDynamicConfig.version + 1),
+      menuConfig: {
+        ...noaDynamicConfig.menuConfig,
+        ...(incoming.menuConfig || {}),
+        routes: Array.isArray(incoming.menuConfig?.routes)
+          ? incoming.menuConfig.routes.slice(0, 10)
+          : noaDynamicConfig.menuConfig.routes,
+      },
+      routingConfig: {
+        ...noaDynamicConfig.routingConfig,
+        ...(incoming.routingConfig || {}),
+        harelPhones: harelMerged,
+      },
+      mediaPool: Array.isArray(incoming.mediaPool)
+        ? incoming.mediaPool.slice(0, 40)
+        : noaDynamicConfig.mediaPool,
+      toolsConfig: Array.isArray(incoming.toolsConfig)
+        ? incoming.toolsConfig.slice(0, 40)
+        : noaDynamicConfig.toolsConfig,
+      tasks: Array.isArray(incoming.tasks)
+        ? incoming.tasks.slice(0, 50)
+        : noaDynamicConfig.tasks,
+    };
+
+    persistNoaDynamicConfig(noaDynamicConfig);
+    broadcastSse('cloud_config_updated', {
+      noaLiveConfig: noaDynamicConfig,
+      cloudConfig: rtState.cloudConfig,
+      versions: rtState.versions,
+      syncStatus: rtState.firebaseSyncStatus,
+    });
+
+    return res.json({
+      ok: true,
+      version: noaDynamicConfig.version,
+      config: noaDynamicConfig,
+    });
+  });
+
+  app.get('/api/noa/ops-state', (_req, res) => {
+    return res.json({
+      ok: true,
+      noaPublicUrl: process.env.NOA_PUBLIC_URL || 'http://localhost:3001',
+      ...workspaceOpsState,
+    });
+  });
+
+  app.post('/api/noa/ops-state', (req, res) => {
+    const body = (req.body || {}) as Partial<ServerWorkspaceOpsState>;
+    workspaceOpsState = {
+      contacts: Array.isArray(body.contacts) ? body.contacts.slice(0, 200) : workspaceOpsState.contacts,
+      handoffs: Array.isArray(body.handoffs) ? body.handoffs.slice(0, 200) : workspaceOpsState.handoffs,
+      tasks: Array.isArray(body.tasks) ? body.tasks.slice(0, 200) : workspaceOpsState.tasks,
+      calendarEvents: Array.isArray(body.calendarEvents)
+        ? body.calendarEvents.slice(0, 200)
+        : workspaceOpsState.calendarEvents,
+      updatedAt: new Date().toISOString(),
+    };
+    persistWorkspaceOpsState(workspaceOpsState);
+    broadcastSse('ops_state_updated', workspaceOpsState);
+    return res.json({ ok: true, ...workspaceOpsState });
+  });
+
+  app.post('/api/noa/test-server', async (req, res) => {
+    const targetInput = String(req.body?.url || process.env.NOA_PUBLIC_URL || 'http://localhost:3001').trim();
+    const cleanBase = targetInput.replace(/\/$/, '');
+    if (!isSafeHealthTargetUrl(cleanBase)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_OR_UNSAFE_URL' });
+    }
+    const t0 = Date.now();
+    try {
+      const response = await fetch(`${cleanBase}/health`, {
+        signal: AbortSignal.timeout(4000),
+      });
+      const latencyMs = Date.now() - t0;
+      const text = await response.text();
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {}
+      return res.json({
+        ok: response.ok && Boolean(parsed.ok ?? true),
+        status: response.status,
+        latencyMs,
+        target: `${cleanBase}/health`,
+        data: parsed,
+      });
+    } catch (err: unknown) {
+      return res.json({
+        ok: false,
+        status: 0,
+        latencyMs: Date.now() - t0,
+        target: `${cleanBase}/health`,
+        error: err instanceof Error ? err.message : 'LOCAL_SERVER_UNREACHABLE',
+      });
+    }
+  });
+
+  app.get('/api/noa/export-server', (req, res) => {
+    const srcPath = path.join(__dirname, 'public', 'assets', 'aistudio', 'noa_server_2_58ffd1c6.mjs');
+    try {
+      if (!fs.existsSync(srcPath)) {
+        return res.status(404).json({ ok: false, error: 'NOA_SERVER_TEMPLATE_NOT_FOUND' });
+      }
+      let content = fs.readFileSync(srcPath, 'utf8');
+      const reqHost = req.headers.host || `localhost:${PORT}`;
+      const proto = req.headers['x-forwarded-proto'] ? String(req.headers['x-forwarded-proto']) : 'http';
+      const dynamicUrl =
+        process.env.NOA_DYNAMIC_CONFIG_URL || `${proto}://${reqHost}/api/noa/config?configId=noa_server_main`;
+
+      content = content.replace(
+        /const NOA_DYNAMIC_CONFIG_URL = process\.env\.NOA_DYNAMIC_CONFIG_URL \|\| .*?;/,
+        `const NOA_DYNAMIC_CONFIG_URL = process.env.NOA_DYNAMIC_CONFIG_URL || ${JSON.stringify(dynamicUrl)};`
+      );
+      content = content.replace(
+        /let LIVE_CONFIG = \{[\s\S]*?\n\};/,
+        `let LIVE_CONFIG = ${JSON.stringify(noaDynamicConfig, null, 2)};`
+      );
+      res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="noa_server_2.mjs"');
+      return res.send(content);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'EXPORT_FAILED',
       });
     }
   });

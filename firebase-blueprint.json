@@ -1,0 +1,219 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized operator record in /admins/{uid} for RBAC verification",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["super_admin", "operator"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "WhatsappContact": {
+      "title": "WhatsappContact",
+      "description": "Live caller memory, business/personal context scope, mute timer, and status tag for a WhatsApp contact",
+      "type": "object",
+      "properties": {
+        "phoneKey": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phone": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "contextScope": { "type": "string", "enum": ["business", "personal"] },
+        "statusTag": { "type": "string", "enum": ["open", "handoff_to_rami", "done", "muted"] },
+        "memorySummary": { "type": "string", "maxLength": 2000 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "tier": { "type": "string", "maxLength": 64 },
+        "comaxNumber": { "type": "string", "maxLength": 64 },
+        "activeSite": { "type": "string", "maxLength": 200 },
+        "mutedUntil": { "type": "number" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "phoneKey",
+        "phone",
+        "name",
+        "contextScope",
+        "statusTag",
+        "memorySummary",
+        "notes",
+        "tier",
+        "comaxNumber",
+        "activeSite",
+        "mutedUntil",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HandoffInquiry": {
+      "title": "HandoffInquiry",
+      "description": "Customer inquiry escalated or handed off to Rami with strict business/personal isolation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contactPhoneKey": { "type": "string", "maxLength": 64 },
+        "chatId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "contextScope": { "type": "string", "enum": ["business", "personal"] },
+        "status": { "type": "string", "enum": ["open", "handoff_to_rami", "done", "muted"] },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "contactPhoneKey",
+        "chatId",
+        "customerName",
+        "reason",
+        "summary",
+        "contextScope",
+        "status",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "NoaTask": {
+      "title": "NoaTask",
+      "description": "Noa AI task engine record separated strictly into work vs private",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["work", "private"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "dueTime": { "type": "string", "maxLength": 16 },
+        "dow": { "type": "string", "maxLength": 16 },
+        "place": { "type": "string", "maxLength": 200 },
+        "leadMin": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "handoff_to_rami", "done", "muted"] },
+        "contactPhoneKey": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "kind",
+        "title",
+        "dueDate",
+        "dueTime",
+        "dow",
+        "place",
+        "leadMin",
+        "status",
+        "contactPhoneKey",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CalendarEventRecord": {
+      "title": "CalendarEventRecord",
+      "description": "Synchronized meeting from Rami calendar (rami.msarwa1@gmail.com) linked directly to a WhatsApp chat",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "startIso": { "type": "string", "maxLength": 64 },
+        "endIso": { "type": "string", "maxLength": 64 },
+        "participantName": { "type": "string", "maxLength": 120 },
+        "contactPhoneKey": { "type": "string", "maxLength": 64 },
+        "chatId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["confirmed", "tentative", "cancelled", "done"] },
+        "contextScope": { "type": "string", "enum": ["business", "personal"] },
+        "source": { "type": "string", "enum": ["google_calendar", "noa_sync"] },
+        "googleEventId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "title",
+        "startIso",
+        "endIso",
+        "participantName",
+        "contactPhoneKey",
+        "chatId",
+        "status",
+        "contextScope",
+        "source",
+        "googleEventId",
+        "notes",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "NoaServerConfig": {
+      "title": "NoaServerConfig",
+      "description": "Dynamic server configuration matching LIVE_CONFIG in noa_server_2.mjs stored with native Firestore maps and lists",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "number" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "updatedByEmail": { "type": "string", "maxLength": 160 },
+        "brainProvider": { "type": "string", "enum": ["gemini", "claude"] },
+        "brainModel": { "type": "string", "maxLength": 100 },
+        "temperature": { "type": "number" },
+        "systemPrompt": { "type": "string", "maxLength": 20000 },
+        "ownerPhone": { "type": "string", "maxLength": 32 },
+        "blockedPhones": { "type": "array" },
+        "configData": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "version",
+        "ownerUid",
+        "updatedByEmail",
+        "brainProvider",
+        "brainModel",
+        "temperature",
+        "systemPrompt",
+        "ownerPhone",
+        "blockedPhones",
+        "configData",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin directory used for explicit server-enforced RBAC checks"
+    },
+    "/whatsapp_contacts/{phoneKey}": {
+      "schema": { "$ref": "#/entities/WhatsappContact" },
+      "description": "Live WhatsApp caller memory, temporary mute state, business/personal separation, and status tags"
+    },
+    "/handoffs/{handoffId}": {
+      "schema": { "$ref": "#/entities/HandoffInquiry" },
+      "description": "Inquiries escalated or transferred to Rami"
+    },
+    "/noa_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/NoaTask" },
+      "description": "Noa task engine queue separated by work and private"
+    },
+    "/calendar_events/{eventId}": {
+      "schema": { "$ref": "#/entities/CalendarEventRecord" },
+      "description": "Online calendar events for Rami linked back to WhatsApp chats"
+    },
+    "/noa_configs/{configId}": {
+      "schema": { "$ref": "#/entities/NoaServerConfig" },
+      "description": "Dynamic Noa server LIVE_CONFIG versions synchronized with the studio"
+    }
+  }
+}

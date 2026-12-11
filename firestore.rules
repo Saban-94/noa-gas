@@ -1,0 +1,495 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'hsaban2025@gmail.com' ||
+        request.auth.token.email == 'rami.msarwa1@gmail.com'
+      );
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(data) {
+      return isSignedIn() && data.ownerUid == request.auth.uid;
+    }
+
+    function isValidContextScope(val) {
+      return val is string && (val == 'business' || val == 'personal');
+    }
+
+    function isValidOperationalStatus(val) {
+      return val is string && (
+        val == 'open' ||
+        val == 'handoff_to_rami' ||
+        val == 'done' ||
+        val == 'muted'
+      );
+    }
+
+    function isValidWhatsappContact(data) {
+      return data.keys().hasAll([
+          'phoneKey',
+          'phone',
+          'name',
+          'contextScope',
+          'statusTag',
+          'memorySummary',
+          'notes',
+          'tier',
+          'comaxNumber',
+          'activeSite',
+          'mutedUntil',
+          'ownerUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'phoneKey',
+          'phone',
+          'name',
+          'contextScope',
+          'statusTag',
+          'memorySummary',
+          'notes',
+          'tier',
+          'comaxNumber',
+          'activeSite',
+          'mutedUntil',
+          'ownerUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.phoneKey) &&
+        data.phoneKey.size() <= 64 &&
+        data.phone is string && data.phone.size() >= 3 && data.phone.size() <= 32 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        isValidContextScope(data.contextScope) &&
+        isValidOperationalStatus(data.statusTag) &&
+        data.memorySummary is string && data.memorySummary.size() <= 2000 &&
+        data.notes is string && data.notes.size() <= 2000 &&
+        data.tier is string && data.tier.size() <= 64 &&
+        data.comaxNumber is string && data.comaxNumber.size() <= 64 &&
+        data.activeSite is string && data.activeSite.size() <= 200 &&
+        data.mutedUntil is number && data.mutedUntil >= 0 &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidHandoff(data) {
+      return data.keys().hasAll([
+          'id',
+          'contactPhoneKey',
+          'chatId',
+          'customerName',
+          'reason',
+          'summary',
+          'contextScope',
+          'status',
+          'ownerUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'contactPhoneKey',
+          'chatId',
+          'customerName',
+          'reason',
+          'summary',
+          'contextScope',
+          'status',
+          'ownerUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.contactPhoneKey is string && data.contactPhoneKey.size() >= 1 && data.contactPhoneKey.size() <= 64 &&
+        data.chatId is string && data.chatId.size() >= 1 && data.chatId.size() <= 128 &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120 &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 300 &&
+        data.summary is string && data.summary.size() <= 2000 &&
+        isValidContextScope(data.contextScope) &&
+        isValidOperationalStatus(data.status) &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNoaTask(data) {
+      return data.keys().hasAll([
+          'id',
+          'kind',
+          'title',
+          'dueDate',
+          'dueTime',
+          'dow',
+          'place',
+          'leadMin',
+          'status',
+          'contactPhoneKey',
+          'ownerUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'kind',
+          'title',
+          'dueDate',
+          'dueTime',
+          'dow',
+          'place',
+          'leadMin',
+          'status',
+          'contactPhoneKey',
+          'ownerUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.kind is string && (data.kind == 'work' || data.kind == 'private') &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.dueDate is string && data.dueDate.size() <= 32 &&
+        data.dueTime is string && data.dueTime.size() <= 16 &&
+        data.dow is string && data.dow.size() <= 16 &&
+        data.place is string && data.place.size() <= 200 &&
+        data.leadMin is number && data.leadMin >= 0 && data.leadMin <= 10080 &&
+        isValidOperationalStatus(data.status) &&
+        data.contactPhoneKey is string && data.contactPhoneKey.size() <= 64 &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCalendarEvent(data) {
+      return data.keys().hasAll([
+          'id',
+          'title',
+          'startIso',
+          'endIso',
+          'participantName',
+          'contactPhoneKey',
+          'chatId',
+          'status',
+          'contextScope',
+          'source',
+          'googleEventId',
+          'notes',
+          'ownerUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'title',
+          'startIso',
+          'endIso',
+          'participantName',
+          'contactPhoneKey',
+          'chatId',
+          'status',
+          'contextScope',
+          'source',
+          'googleEventId',
+          'notes',
+          'ownerUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.startIso is string && data.startIso.size() >= 4 && data.startIso.size() <= 64 &&
+        data.endIso is string && data.endIso.size() <= 64 &&
+        data.participantName is string && data.participantName.size() <= 120 &&
+        data.contactPhoneKey is string && data.contactPhoneKey.size() <= 64 &&
+        data.chatId is string && data.chatId.size() <= 128 &&
+        data.status is string && (
+          data.status == 'confirmed' ||
+          data.status == 'tentative' ||
+          data.status == 'cancelled' ||
+          data.status == 'done'
+        ) &&
+        isValidContextScope(data.contextScope) &&
+        data.source is string && (data.source == 'google_calendar' || data.source == 'noa_sync') &&
+        data.googleEventId is string && data.googleEventId.size() <= 128 &&
+        data.notes is string && data.notes.size() <= 1000 &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNoaConfig(data) {
+      return data.keys().hasAll([
+          'id',
+          'version',
+          'ownerUid',
+          'updatedByEmail',
+          'brainProvider',
+          'brainModel',
+          'temperature',
+          'systemPrompt',
+          'ownerPhone',
+          'blockedPhones',
+          'configData',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'version',
+          'ownerUid',
+          'updatedByEmail',
+          'brainProvider',
+          'brainModel',
+          'temperature',
+          'systemPrompt',
+          'ownerPhone',
+          'blockedPhones',
+          'configData',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.version is number && data.version >= 1 &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.updatedByEmail is string && data.updatedByEmail.size() <= 160 &&
+        data.brainProvider is string && (data.brainProvider == 'gemini' || data.brainProvider == 'claude') &&
+        data.brainModel is string && data.brainModel.size() >= 1 && data.brainModel.size() <= 100 &&
+        data.temperature is number && data.temperature >= 0 && data.temperature <= 2 &&
+        data.systemPrompt is string && data.systemPrompt.size() <= 20000 &&
+        data.ownerPhone is string && data.ownerPhone.size() <= 32 &&
+        data.blockedPhones is list && data.blockedPhones.size() <= 30 &&
+        (data.blockedPhones.size() == 0 || (data.blockedPhones[0] is string && data.blockedPhones[0].size() <= 32)) &&
+        data.configData is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Boot-time connection check document (no PII)
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, create, update, delete: if false;
+    }
+
+    // Explicit Admin RBAC directory (cannot be self-assigned)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isValidId(uid) && isAdmin();
+    }
+
+    // Live WhatsApp caller memory & temporary mute status
+    match /whatsapp_contacts/{phoneKey} {
+      allow get: if isValidId(phoneKey) && isSignedIn() && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(phoneKey) &&
+        isSignedIn() &&
+        isValidWhatsappContact(incoming()) &&
+        incoming().phoneKey == phoneKey &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(phoneKey) &&
+        isSignedIn() &&
+        isValidWhatsappContact(incoming()) &&
+        incoming().phoneKey == existing().phoneKey &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'contextScope',
+              'statusTag',
+              'memorySummary',
+              'notes',
+              'tier',
+              'comaxNumber',
+              'activeSite',
+              'mutedUntil',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(phoneKey) && isAdmin();
+    }
+
+    // Escalated / handed-off inquiries to Rami
+    match /handoffs/{handoffId} {
+      allow get: if isValidId(handoffId) && isSignedIn() && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(handoffId) &&
+        isSignedIn() &&
+        isValidHandoff(incoming()) &&
+        incoming().id == handoffId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(handoffId) &&
+        isSignedIn() &&
+        isValidHandoff(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().status != 'done' &&
+            isOwner(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'reason',
+              'summary',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(handoffId) && isAdmin();
+    }
+
+    // Noa Tasks Engine (work vs private)
+    match /noa_tasks/{taskId} {
+      allow get: if isValidId(taskId) && isSignedIn() && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(taskId) &&
+        isSignedIn() &&
+        isValidNoaTask(incoming()) &&
+        incoming().id == taskId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(taskId) &&
+        isSignedIn() &&
+        isValidNoaTask(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().status != 'done' &&
+            isOwner(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'dueDate',
+              'dueTime',
+              'dow',
+              'place',
+              'leadMin',
+              'status',
+              'contactPhoneKey',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(taskId) && (isOwner(existing()) || isAdmin());
+    }
+
+    // Rami Online Calendar Events linked directly to WhatsApp chats
+    match /calendar_events/{eventId} {
+      allow get: if isValidId(eventId) && isSignedIn() && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(eventId) &&
+        isSignedIn() &&
+        isValidCalendarEvent(incoming()) &&
+        incoming().id == eventId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(eventId) &&
+        isSignedIn() &&
+        isValidCalendarEvent(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'startIso',
+              'endIso',
+              'participantName',
+              'contactPhoneKey',
+              'chatId',
+              'status',
+              'googleEventId',
+              'notes',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(eventId) && (isOwner(existing()) || isAdmin());
+    }
+
+    // Dynamic Noa Server LIVE_CONFIG
+    match /noa_configs/{configId} {
+      allow get: if isValidId(configId) && isSignedIn() && (isOwner(existing()) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(configId) &&
+        isSignedIn() &&
+        isAdmin() &&
+        isValidNoaConfig(incoming()) &&
+        incoming().id == configId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(configId) &&
+        isSignedIn() &&
+        isAdmin() &&
+        isValidNoaConfig(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'version',
+          'updatedByEmail',
+          'brainProvider',
+          'brainModel',
+          'temperature',
+          'systemPrompt',
+          'ownerPhone',
+          'blockedPhones',
+          'configData',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(configId) && isAdmin();
+    }
+  }
+}

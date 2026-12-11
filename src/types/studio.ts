@@ -1,4 +1,45 @@
-export type StudioTab = 'whatsapp' | 'cloud_studio' | 'admin' | 'files';
+export type StudioTab =
+  | 'whatsapp'
+  | 'calendar_ops'
+  | 'noa_design_server'
+  | 'menu_studio'
+  | 'cloud_studio'
+  | 'admin'
+  | 'files';
+
+export type ContextScope = 'business' | 'personal';
+
+export type OperationalStatusTag = 'open' | 'handoff_to_rami' | 'done' | 'muted';
+
+export type WhatsAppConnectionMode = 'auto' | 'local' | 'cloud';
+
+export interface MenuRouteConfig {
+  id: string;
+  digit: string;
+  emoji: string;
+  title: string;
+  description: string;
+  stageId: string;
+  followUpReply: string;
+  attachMediaKey?: string;
+  enabled: boolean;
+}
+
+export interface MenuDesignConfig {
+  presetName: string;
+  headerTitle: string;
+  greetingKnownTemplate: string;
+  greetingGuest: string;
+  introSubtitle: string;
+  dividerLine: string;
+  footerPrompt: string;
+  triggerKeywords: string;
+  heroMediaKey: string;
+  sendMediaWithMenu: boolean;
+  orderSuccessMediaKey: string;
+  meetingSuccessMediaKey: string;
+  routes: MenuRouteConfig[];
+}
 
 export type ChatWorkMode = 'auto' | 'takeover' | 'readonly' | 'parallel';
 
@@ -13,7 +54,15 @@ export type MessageReadStatus = 'sent' | 'delivered' | 'read';
 
 export type ChatType = 'private' | 'dispatch_group';
 
-export type ChatFilterMode = 'all' | 'unread' | 'takeover' | 'dispatch_group' | 'private';
+export type ChatFilterMode =
+  | 'all'
+  | 'business'
+  | 'personal'
+  | 'open_inquiries'
+  | 'unread'
+  | 'takeover'
+  | 'dispatch_group'
+  | 'private';
 
 export type OperatorRole = 'rami' | 'harel' | 'unauthorized';
 
@@ -65,6 +114,7 @@ export interface CloudConfigPayload {
   hotReloadEnabled: boolean;
   noaAutoReplyEnabled?: boolean;
   defaultParallelRule: ParallelInterventionRule;
+  menuDesign?: MenuDesignConfig;
 }
 
 export interface CloudConfigVersion {
@@ -80,6 +130,7 @@ export interface CloudConfigVersion {
   hotReloadEnabled: boolean;
   noaAutoReplyEnabled?: boolean;
   defaultParallelRule: ParallelInterventionRule;
+  menuDesign?: MenuDesignConfig;
 }
 
 export interface FirebaseChatRecord {
@@ -114,6 +165,10 @@ export interface FirebaseMessageMeta {
   blocked?: boolean;
   blockReason?: string;
   waMessageId?: string;
+  mediaUrl?: string;
+  audioTranscript?: string;
+  imageAnalysis?: string;
+  mapsUrl?: string;
 }
 
 export interface FirebaseMessageRecord {
@@ -133,6 +188,141 @@ export interface FirebaseMessageRecord {
     blocked?: boolean;
     blockReason?: string;
   };
+}
+
+export interface WhatsappContactMemory {
+  phoneKey: string;
+  phone: string;
+  name: string;
+  contextScope: ContextScope;
+  statusTag: OperationalStatusTag;
+  memorySummary: string;
+  notes: string;
+  tier: string;
+  comaxNumber: string;
+  activeSite: string;
+  mutedUntil: number;
+  updatedAt: string;
+}
+
+export interface HandoffInquiry {
+  id: string;
+  contactPhoneKey: string;
+  chatId: string;
+  customerName: string;
+  reason: string;
+  summary: string;
+  contextScope: ContextScope;
+  status: OperationalStatusTag;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NoaTaskRecord {
+  id: string;
+  kind: 'work' | 'private';
+  title: string;
+  dueDate: string;
+  dueTime: string;
+  dow: string;
+  place: string;
+  leadMin: number;
+  status: OperationalStatusTag;
+  contactPhoneKey: string;
+  updatedAt: string;
+}
+
+export interface RamiCalendarEvent {
+  id: string;
+  title: string;
+  startIso: string;
+  endIso: string;
+  participantName: string;
+  contactPhoneKey: string;
+  chatId: string;
+  status: 'confirmed' | 'tentative' | 'cancelled' | 'done';
+  contextScope: ContextScope;
+  source: 'google_calendar' | 'noa_sync';
+  googleEventId: string;
+  notes: string;
+  updatedAt: string;
+}
+
+export interface NoaLiveMenuRoute {
+  key: string;
+  emoji: string;
+  label: string;
+  stage: string;
+  autoReply: string;
+}
+
+export interface NoaLiveMediaItem {
+  code: string;
+  eventType: string;
+  url: string;
+  active: boolean;
+  triggers: string;
+}
+
+export interface NoaLiveToolItem {
+  name: string;
+  description: string;
+  customerEnabled: boolean;
+  ownerEnabled: boolean;
+}
+
+export interface NoaLiveConfig {
+  version: number;
+  brainProvider: 'gemini' | 'claude';
+  brainModel: string;
+  temperaturePercent: number;
+  maxHistory: number;
+  maxRounds: number;
+  agentHours: string;
+  commandMode: 'scheduled' | 'manual_on' | 'muted';
+  allMuted: boolean;
+  draftMode: boolean;
+  ownerPhone: string;
+  dispatchGroupId: string;
+  systemPrompt: string;
+  runtimeRules: string;
+  menuConfig: {
+    title: string;
+    greetingKnown: string;
+    greetingGuest: string;
+    subtitle: string;
+    separator: string;
+    footer: string;
+    menuImageUrl: string;
+    routes: NoaLiveMenuRoute[];
+    replyCardStyle: {
+      defaultEmoji: string;
+      bulletIcon: string;
+      questionPrefix: string;
+      sampleHeadline: string;
+    };
+  };
+  routingConfig: {
+    ramiPhones: string[];
+    harelPhones: string[];
+    momPhones: string[];
+    chameleonSimPhones: string[];
+    friendsList: Array<{ name: string; phone: string }>;
+    chameleonRoles: Array<{ keyword: string; tier: string }>;
+    botMenuMarkers: string[];
+  };
+  mediaPool: NoaLiveMediaItem[];
+  toolsConfig: NoaLiveToolItem[];
+  tasks: Array<{
+    id: string;
+    kind: 'work' | 'private';
+    title: string;
+    dow: number;
+    dueTime: string;
+    place: string;
+    leadMin: number;
+    status: 'active' | 'done';
+  }>;
 }
 
 export interface RealtimeAlertItem {
@@ -167,6 +357,7 @@ export interface FirebaseSyncStatus {
   localBridgeUrl?: string;
   localBridgeConnected?: boolean;
   localWhatsappReady?: boolean;
+  allowLocalBridge?: boolean;
   apiAvailable?: boolean;
   transportLabel?: string;
   hotReloadRevision: number;

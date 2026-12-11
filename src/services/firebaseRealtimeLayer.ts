@@ -17,19 +17,30 @@ import type {
   FirebaseChatRecord,
   FirebaseMessageRecord,
   FirebaseSyncStatus,
+  MenuDesignConfig,
   MessageRole,
   OperatorProfile,
   ParallelInterventionRule,
   RealtimeAlertItem,
   ServerToolDef,
 } from '../types/studio';
+import {
+  canAutoProbeLocalBridge,
+  ensureApiAvailability,
+  getTransportSnapshot,
+  isApiAvailable,
+  markApiUnavailable,
+  markLocalBridgeResult,
+  putFirebaseRtdbDirect,
+  readFirebaseRtdbDirect,
+  safeJsonFetch,
+  sanitizeFirebaseKey,
+  setAllowLocalBridge,
+  subscribeTransport,
+} from './clientTransport';
 
 const LOCAL_REALTIME_CACHE_KEY = 'noa_gas_canvas_v2_realtime_cache';
 const LOCAL_BRIDGE_URL_KEY = 'noa_gas_local_bridge_url';
-
-function sanitizeFirebaseKey(key: string): string {
-  return String(key || '').replace(/[.#$\[\]]/g, '_');
-}
 
 function getNowILHm(): string {
   try {
@@ -41,60 +52,6 @@ function getNowILHm(): string {
     }).format(new Date());
   } catch {
     return new Date().toTimeString().slice(0, 5);
-  }
-}
-
-async function safeJsonFetch<T = Record<string, unknown>>(
-  url: string,
-  options?: RequestInit,
-  timeoutMs = 5000
-): Promise<{ ok: boolean; status: number; is404: boolean; data: T | null; error?: string }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { ...options, signal: controller.signal });
-    const ct = res.headers.get('content-type') || '';
-    if (res.status === 404) {
-      return { ok: false, status: 404, is404: true, data: null, error: 'HTTP_404' };
-    }
-    if (!ct.includes('application/json')) {
-      return {
-        ok: false,
-        status: res.status,
-        is404: res.ok && ct.includes('text/html'),
-        data: null,
-        error: 'NON_JSON_RESPONSE',
-      };
-    }
-    const data = (await res.json()) as T;
-    return { ok: res.ok, status: res.status, is404: false, data };
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      status: 0,
-      is404: false,
-      data: null,
-      error: err instanceof Error ? err.message : 'NETWORK_ERROR',
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function putFirebaseDirect(rtdbUrl: string, subPath: string, payload: unknown): Promise<boolean> {
-  if (!rtdbUrl) return false;
-  const cleanBase = rtdbUrl.replace(/\/$/, '');
-  const cleanPath = subPath.replace(/^\//, '');
-  try {
-    const res = await fetch(`${cleanBase}/${cleanPath}.json`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(4000),
-    });
-    return res.ok;
-  } catch {
-    return false;
   }
 }
 
@@ -237,31 +194,45 @@ export function useFirebaseRealtimeLayer(
     }
   });
 
+  const initialTransport = getTransportSnapshot();
   const [syncStatus, setSyncStatus] = useState<FirebaseSyncStatus>({
-    mode: 'local_server_fallback',
+    mode: initialTransport.staticHostMode ? 'offline_browser_cache' : 'local_server_fallback',
     rtdbUrl,
     lastSyncedAt: 'מתחבר...',
-    detail: 'בודק זמינות שרת Real-time...',
+    detail: initialTransport.staticHostMode
+      ? 'מצב ענן ישיר (Firebase RTDB + GAS) — ללא פניות /api מיותרות'
+      : 'בודק זמינות שרת Real-time...',
     sseConnected: false,
     wsConnected: false,
-    localBridgeUrl: 'http://localhost:3001',
+    localBridgeUrl,
     localBridgeConnected: false,
     localWhatsappReady: false,
-    apiAvailable: true,
-    transportLabel: 'בודק ערוצים...',
+    allowLocalBridge: initialTransport.allowLocalBridge,
+    apiAvailable: initialTransport.apiAvailable,
+    transportLabel: initialTransport.staticHostMode ? 'Firebase RTDB ישיר (ללא 404)' : 'בודק ערוצים...',
     hotReloadRevision: 1,
   });
 
   const [lastRbacError, setLastRbacError] = useState<string | null>(null);
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
-  const apiAvailableRef = useRef(true);
   const cloudConfigRef = useRef(cloudConfig);
   cloudConfigRef.current = cloudConfig;
   const localBridgeUrlRef = useRef(localBridgeUrl);
   localBridgeUrlRef.current = localBridgeUrl;
   const rtdbUrlRef = useRef(rtdbUrl);
   rtdbUrlRef.current = rtdbUrl;
+
+  useEffect(() => {
+    return subscribeTransport((snap) => {
+      setSyncStatus((prev) => ({
+        ...prev,
+        apiAvailable: snap.apiAvailable,
+        allowLocalBridge: snap.allowLocalBridge,
+        localBridgeConnected: snap.localBridgeReachable,
+      }));
+    });
+  }, []);
 
   const setLocalBridgeUrl = useCallback((url: string) => {
     const clean = url.trim().replace(/\/$/, '') || 'http://localhost:3001';
@@ -272,7 +243,7 @@ export function useFirebaseRealtimeLayer(
     setSyncStatus((prev) => ({ ...prev, localBridgeUrl: clean }));
   }, []);
 
-  // Save lightweight fallback cache in localStorage
+  // Persist lightweight fallback cache in localStorage
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -283,6 +254,104 @@ export function useFirebaseRealtimeLayer(
       // ignore quota error
     }
   }, [chats, messagesByChat, cloudConfig]);
+
+  // Direct Firebase RTDB hydration (used in staticHostMode when /api/* is unavailable)
+  const pullDirectFromFirebaseRtdb = useCallback(async (): Promise<'ok' | 'auth_required' | 'error'> => {
+    const base = rtdbUrlRef.current;
+    if (!base) return 'error';
+    const [chatsRes, msgsRes, cfgRes] = await Promise.all([
+      readFirebaseRtdbDirect<Record<string, FirebaseChatRecord>>(base, 'chats', 4000),
+      readFirebaseRtdbDirect<Record<string, Record<string, FirebaseMessageRecord>>>(base, 'messages', 4500),
+      readFirebaseRtdbDirect<CloudConfigPayload & { hotReloadRevision?: number }>(base, 'cloudConfig/current', 4000),
+    ]);
+
+    if (chatsRes.authRequired || msgsRes.authRequired || cfgRes.authRequired) {
+      setSyncStatus((prev) => ({
+        ...prev,
+        mode: 'offline_browser_cache',
+        lastSyncedAt: getNowILHm(),
+        transportLabel: 'Firebase RTDB (מאובטח Auth) + GAS ישיר',
+        detail: 'RTDB זמין ומאובטח (401) — ממשיך עם מטמון מקומי + Apps Script ישיר ללא 404.',
+      }));
+      return 'auth_required';
+    }
+
+    let hydratedAny = false;
+    if (chatsRes.ok && chatsRes.data && typeof chatsRes.data === 'object') {
+      const remoteChats = Object.values(chatsRes.data)
+        .filter((c): c is FirebaseChatRecord => Boolean(c && c.chatId))
+        .sort((a, b) => (b.lastMessageTs || 0) - (a.lastMessageTs || 0));
+      if (remoteChats.length > 0) {
+        hydratedAny = true;
+        setChats((prev) => {
+          const byId = new Map<string, FirebaseChatRecord>();
+          for (const c of prev) byId.set(c.chatId, c);
+          for (const rc of remoteChats) {
+            const existing = byId.get(rc.chatId);
+            if (!existing || (rc.lastMessageTs || 0) >= (existing.lastMessageTs || 0)) {
+              byId.set(rc.chatId, { ...(existing || {}), ...rc });
+            }
+          }
+          return Array.from(byId.values()).sort((a, b) => (b.lastMessageTs || 0) - (a.lastMessageTs || 0));
+        });
+      }
+    }
+
+    if (msgsRes.ok && msgsRes.data && typeof msgsRes.data === 'object') {
+      hydratedAny = true;
+      setMessagesByChat((prev) => {
+        const next = { ...prev };
+        for (const [rawKey, bucket] of Object.entries(msgsRes.data || {})) {
+          if (!bucket || typeof bucket !== 'object') continue;
+          const items = Object.values(bucket)
+            .filter((m): m is FirebaseMessageRecord => Boolean(m && m.id && m.chatId))
+            .sort((a, b) => (a.meta?.ts || 0) - (b.meta?.ts || 0));
+          if (items.length === 0) continue;
+          const realChatId = items[0].chatId || rawKey;
+          const existing = next[realChatId] || [];
+          const mergedMap = new Map<string, FirebaseMessageRecord>();
+          for (const em of existing) mergedMap.set(em.id, em);
+          for (const rm of items) mergedMap.set(rm.id, rm);
+          next[realChatId] = Array.from(mergedMap.values()).sort((a, b) => (a.meta?.ts || 0) - (b.meta?.ts || 0));
+        }
+        return next;
+      });
+    }
+
+    if (cfgRes.ok && cfgRes.data) {
+      hydratedAny = true;
+      const cfg = cfgRes.data;
+      setCloudConfig((prev) => ({
+        tools: Array.isArray(cfg.tools) && cfg.tools.length > 0 ? cfg.tools : prev.tools,
+        behaviorRules:
+          Array.isArray(cfg.behaviorRules) && cfg.behaviorRules.length > 0 ? cfg.behaviorRules : prev.behaviorRules,
+        systemPrompt: cfg.systemPrompt || prev.systemPrompt,
+        hotReloadEnabled:
+          typeof cfg.hotReloadEnabled === 'boolean' ? cfg.hotReloadEnabled : prev.hotReloadEnabled,
+        noaAutoReplyEnabled:
+          typeof cfg.noaAutoReplyEnabled === 'boolean' ? cfg.noaAutoReplyEnabled : prev.noaAutoReplyEnabled,
+        defaultParallelRule: cfg.defaultParallelRule || prev.defaultParallelRule,
+      }));
+      if (typeof cfg.hotReloadRevision === 'number') {
+        setSyncStatus((prev) => ({ ...prev, hotReloadRevision: cfg.hotReloadRevision || prev.hotReloadRevision }));
+      }
+    }
+
+    if (chatsRes.ok || msgsRes.ok || cfgRes.ok) {
+      setSyncStatus((prev) => ({
+        ...prev,
+        mode: 'connected_rtdb',
+        lastSyncedAt: getNowILHm(),
+        transportLabel: 'Firebase RTDB חי (מצב ענן ישיר)',
+        detail: hydratedAny
+          ? 'מסונכרן בזמן אמת ישירות מול Firebase RTDB (ללא תלות ב-/api)'
+          : 'מחובר ישירות ל-Firebase RTDB',
+      }));
+      return 'ok';
+    }
+
+    return 'error';
+  }, []);
 
   const applyRealtimeEvent = useCallback((event: string, data: Record<string, unknown>) => {
     if (event === 'state_sync') {
@@ -299,7 +368,7 @@ export function useFirebaseRealtimeLayer(
           ...prev,
           ...fs,
           localBridgeUrl: localBridgeUrlRef.current,
-          apiAvailable: true,
+          apiAvailable: isApiAvailable(),
         }));
       }
       return;
@@ -380,7 +449,7 @@ export function useFirebaseRealtimeLayer(
           ...prev,
           ...(data.syncStatus as FirebaseSyncStatus),
           localBridgeUrl: localBridgeUrlRef.current,
-          apiAvailable: true,
+          apiAvailable: isApiAvailable(),
         }));
       }
       return;
@@ -400,14 +469,24 @@ export function useFirebaseRealtimeLayer(
         ...prev,
         ...(data as unknown as FirebaseSyncStatus),
         localBridgeUrl: localBridgeUrlRef.current,
-        apiAvailable: true,
+        apiAvailable: isApiAvailable(),
       }));
     }
   }, []);
 
-  // Direct Local Bridge probe & pull (noa_server_v2.mjs on :3001 or custom URL)
+  // Direct Local Bridge probe & pull — strictly guarded by allowLocalBridge / manual trigger
   const syncWithLocalBridge = useCallback(
-    async (customUrl?: string): Promise<{ ok: boolean; whatsappReady: boolean; count: number }> => {
+    async (
+      customUrl?: string,
+      opts?: { manual?: boolean }
+    ): Promise<{ ok: boolean; whatsappReady: boolean; count: number }> => {
+      const isManual = Boolean(opts?.manual);
+      if (isManual) {
+        setAllowLocalBridge(true);
+      } else if (!canAutoProbeLocalBridge()) {
+        return { ok: false, whatsappReady: false, count: 0 };
+      }
+
       const targetUrl = (customUrl || localBridgeUrlRef.current).trim().replace(/\/$/, '');
       if (!targetUrl) return { ok: false, whatsappReady: false, count: 0 };
 
@@ -415,9 +494,10 @@ export function useFirebaseRealtimeLayer(
         ok?: boolean;
         isNoaReady?: boolean;
         hotReloadRevision?: number;
-      }>(`${targetUrl}/health`, undefined, 2500);
+      }>(`${targetUrl}/health`, undefined, 2200);
 
       if (!health.ok || !health.data?.ok) {
+        markLocalBridgeResult(false);
         setSyncStatus((prev) => ({
           ...prev,
           localBridgeUrl: targetUrl,
@@ -427,11 +507,13 @@ export function useFirebaseRealtimeLayer(
         return { ok: false, whatsappReady: false, count: 0 };
       }
 
+      markLocalBridgeResult(true);
+
       const liveMsgsRes = await safeJsonFetch<{
         ok?: boolean;
         chats?: FirebaseChatRecord[];
         messages?: FirebaseMessageRecord[];
-      }>(`${targetUrl}/api/live-messages?limit=80`, undefined, 3500);
+      }>(`${targetUrl}/api/live-messages?limit=80`, undefined, 3200);
 
       let mergedCount = 0;
       if (liveMsgsRes.ok && liveMsgsRes.data) {
@@ -493,20 +575,20 @@ export function useFirebaseRealtimeLayer(
     []
   );
 
-  // Connect live WebSocket + SSE with strict 404 circuit-breaker (never loops on 404)
+  // Boot connection: checks ensureApiAvailability() once; switches to staticHostMode cleanly on 404
   useEffect(() => {
     let ws: WebSocket | null = null;
     let es: EventSource | null = null;
     let bridgeEs: EventSource | null = null;
+    let rtdbTimer: ReturnType<typeof setInterval> | null = null;
     let closed = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retryDelayMs = 2500;
 
     const connectLocalBridgeSse = () => {
-      if (closed || bridgeEs) return;
+      if (closed || bridgeEs || !canAutoProbeLocalBridge()) return;
       const targetUrl = localBridgeUrlRef.current.trim().replace(/\/$/, '');
       if (!targetUrl) return;
-      // Only attach direct SSE to local bridge if we verified its /health is reachable
       syncWithLocalBridge(targetUrl).then((res) => {
         if (!res.ok || closed) return;
         try {
@@ -525,14 +607,31 @@ export function useFirebaseRealtimeLayer(
             bridgeEs?.close();
             bridgeEs = null;
           };
-        } catch {
-          // Ignore CORS/unsupported SSE on older local build
-        }
+        } catch {}
       });
     };
 
+    const startDirectRtdbFallback = async () => {
+      if (closed) return;
+      const res = await pullDirectFromFirebaseRtdb();
+      if (closed) return;
+      if (res === 'ok') {
+        rtdbTimer = setInterval(() => {
+          if (!closed) {
+            pullDirectFromFirebaseRtdb();
+          }
+        }, 12000);
+      }
+      if (canAutoProbeLocalBridge()) {
+        connectLocalBridgeSse();
+      }
+    };
+
     const connectSseFallback = () => {
-      if (closed || !apiAvailableRef.current) return;
+      if (closed || !isApiAvailable()) {
+        startDirectRtdbFallback();
+        return;
+      }
       es = new EventSource('/api/realtime/stream');
 
       const eventNames = [
@@ -563,29 +662,22 @@ export function useFirebaseRealtimeLayer(
       es.onerror = async () => {
         es?.close();
         es = null;
-        // Verify whether /api/realtime/health is 404 before scheduling retry (prevents 404 loop!)
         const probe = await safeJsonFetch('/api/realtime/health', undefined, 2500);
         if (probe.is404) {
-          apiAvailableRef.current = false;
+          markApiUnavailable('SSE_404');
           setSyncStatus((prev) => ({
             ...prev,
             sseConnected: false,
             wsConnected: false,
             apiAvailable: false,
             mode: 'offline_browser_cache',
-            transportLabel: 'מצב Firebase/גשר מקומי (ללא תלות ב-/api)',
-            detail: 'סנכרון שרת /api אינו זמין בסביבה זו — פועל ישירות מול גשר מקומי ומטמון ללא שגיאות 404.',
+            transportLabel: 'Firebase RTDB ישיר (ללא 404)',
+            detail: 'סביבה סטטית — פועל ישירות מול Firebase RTDB ו-Apps Script ללא 404.',
           }));
-          connectLocalBridgeSse();
+          startDirectRtdbFallback();
           return;
         }
 
-        setSyncStatus((prev) => ({
-          ...prev,
-          sseConnected: false,
-          mode: 'offline_browser_cache',
-          detail: 'מנותק זמנית משרת השידור — מתחבר מחדש...',
-        }));
         if (!closed) {
           retryTimer = setTimeout(connectRealtime, retryDelayMs);
           retryDelayMs = Math.min(15000, Math.round(retryDelayMs * 1.5));
@@ -594,7 +686,7 @@ export function useFirebaseRealtimeLayer(
     };
 
     const connectWebSocket = () => {
-      if (closed || !apiAvailableRef.current || typeof WebSocket === 'undefined') {
+      if (closed || !isApiAvailable() || typeof WebSocket === 'undefined') {
         connectSseFallback();
         return;
       }
@@ -631,7 +723,6 @@ export function useFirebaseRealtimeLayer(
           setSyncStatus((prev) => ({ ...prev, wsConnected: false }));
           if (closed) return;
           if (!opened) {
-            // Fall back cleanly to SSE if WS upgrade isn't supported by upstream proxy
             connectSseFallback();
           } else {
             retryTimer = setTimeout(connectRealtime, retryDelayMs);
@@ -649,39 +740,25 @@ export function useFirebaseRealtimeLayer(
 
     const connectRealtime = async () => {
       if (closed) return;
-      const health = await safeJsonFetch<{ ok?: boolean; localBridgeConnected?: boolean; localWhatsappReady?: boolean }>(
-        '/api/realtime/health',
-        undefined,
-        3500
-      );
-
-      if (health.is404) {
-        apiAvailableRef.current = false;
+      const available = await ensureApiAvailability();
+      if (!available) {
         setSyncStatus((prev) => ({
           ...prev,
           apiAvailable: false,
           wsConnected: false,
           sseConnected: false,
           mode: 'offline_browser_cache',
-          transportLabel: 'גשר מקומי ישיר + Firebase RTDB (ללא 404)',
-          detail: 'נתיב /api אינו זמין בדפדפן זה — עבר אוטומטית לסנכרון ישיר מול גשר מקומי ומטמון.',
+          transportLabel: 'Firebase RTDB ישיר + GAS (Static Host)',
+          detail: 'שרת /api אינו פעיל בסביבה זו — מסנכרן ישירות מול Firebase RTDB ו-Apps Script.',
         }));
+        await startDirectRtdbFallback();
+        return;
+      }
+
+      connectWebSocket();
+      if (canAutoProbeLocalBridge()) {
         connectLocalBridgeSse();
-        return;
       }
-
-      if (health.ok) {
-        apiAvailableRef.current = true;
-        connectWebSocket();
-        // Also gently probe direct local bridge once if server doesn't report a connected WS bridge yet
-        if (!health.data?.localBridgeConnected) {
-          connectLocalBridgeSse();
-        }
-        return;
-      }
-
-      // Network timeout or restart: fall back cleanly without spam
-      connectSseFallback();
     };
 
     connectRealtime();
@@ -689,11 +766,12 @@ export function useFirebaseRealtimeLayer(
     return () => {
       closed = true;
       if (retryTimer) clearTimeout(retryTimer);
+      if (rtdbTimer) clearInterval(rtdbTimer);
       ws?.close();
       es?.close();
       bridgeEs?.close();
     };
-  }, [applyRealtimeEvent, syncWithLocalBridge]);
+  }, [applyRealtimeEvent, pullDirectFromFirebaseRtdb, syncWithLocalBridge]);
 
   const updateChatSettings = useCallback(
     async (
@@ -707,7 +785,6 @@ export function useFirebaseRealtimeLayer(
         return { ok: false, error: msg };
       }
 
-      // Optimistic immediate UI update
       setChats((prev) =>
         prev.map((c) =>
           c.chatId === chatId
@@ -721,9 +798,10 @@ export function useFirebaseRealtimeLayer(
         )
       );
 
-      // Push directly to local bridge if connected (dual path)
+      // Push directly to local bridge ONLY if it is confirmed reachable
+      const snap = getTransportSnapshot();
       const bridgeUrl = localBridgeUrlRef.current.trim().replace(/\/$/, '');
-      if (bridgeUrl && (patch.workMode || patch.parallelRule)) {
+      if (snap.localBridgeReachable && bridgeUrl && (patch.workMode || patch.parallelRule)) {
         safeJsonFetch(
           `${bridgeUrl}/api/chat-mode`,
           {
@@ -735,7 +813,7 @@ export function useFirebaseRealtimeLayer(
         ).catch(() => {});
       }
 
-      if (apiAvailableRef.current) {
+      if (isApiAvailable()) {
         const res = await safeJsonFetch<{ ok?: boolean; error?: string; message?: string; chat?: FirebaseChatRecord }>(
           `/api/chats/${encodeURIComponent(chatId)}`,
           {
@@ -744,21 +822,20 @@ export function useFirebaseRealtimeLayer(
             body: JSON.stringify({ ...patch, operatorPhone: operator.phone }),
           }
         );
-        if (res.is404) {
-          apiAvailableRef.current = false;
-        } else if (!res.ok && res.status === 403) {
-          const msg = res.data?.message || res.data?.error || 'אין הרשאה';
-          setLastRbacError(msg);
-          return { ok: false, error: msg };
-        } else if (res.ok) {
-          return { ok: true };
+        if (!res.is404) {
+          if (!res.ok && res.status === 403) {
+            const msg = res.data?.message || res.data?.error || 'אין הרשאה';
+            setLastRbacError(msg);
+            return { ok: false, error: msg };
+          }
+          if (res.ok) return { ok: true };
         }
       }
 
       // Direct Firebase RTDB fallback when /api is unavailable
       const targetChat = chats.find((c) => c.chatId === chatId);
       if (targetChat) {
-        await putFirebaseDirect(rtdbUrlRef.current, `chats/${sanitizeFirebaseKey(chatId)}`, {
+        await putFirebaseRtdbDirect(rtdbUrlRef.current, `chats/${sanitizeFirebaseKey(chatId)}`, {
           ...targetChat,
           ...patch,
           ...(patch.markRead ? { unreadCount: 0 } : {}),
@@ -780,8 +857,9 @@ export function useFirebaseRealtimeLayer(
         return { ok: false, error: msg };
       }
 
-      let serverDeliveredBridge = false;
-      if (apiAvailableRef.current) {
+      const snap = getTransportSnapshot();
+
+      if (isApiAvailable()) {
         const res = await safeJsonFetch<{
           ok?: boolean;
           error?: string;
@@ -796,45 +874,41 @@ export function useFirebaseRealtimeLayer(
           }),
         });
 
-        if (res.is404) {
-          apiAvailableRef.current = false;
-        } else if (!res.ok && res.status === 403) {
-          const errMsg =
-            typeof res.data?.message === 'string'
-              ? res.data.message
-              : typeof res.data?.error === 'string'
-              ? res.data.error
-              : 'נחסם ע"י RBAC';
-          setLastRbacError(errMsg);
-          return { ok: false, error: errMsg };
-        } else if (res.ok && res.data?.message) {
-          serverDeliveredBridge = Boolean(res.data.bridgePushActive);
-          // If server did not have an active WS bridge, also try direct local bridge on browser CORS
-          if (opts.role === 'rami' && !serverDeliveredBridge && localBridgeUrlRef.current) {
-            const direct = await safeJsonFetch(
-              `${localBridgeUrlRef.current}/api/send-manual`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  chatId: opts.chatId,
-                  text: opts.text,
-                  senderName: opts.senderName || operator.name,
-                }),
-              },
-              2500
-            );
-            serverDeliveredBridge = direct.ok;
+        if (!res.is404) {
+          if (!res.ok && res.status === 403) {
+            const errMsg =
+              typeof res.data?.message === 'string'
+                ? res.data.message
+                : typeof res.data?.error === 'string'
+                ? res.data.error
+                : 'נחסם ע"י RBAC';
+            setLastRbacError(errMsg);
+            return { ok: false, error: errMsg };
           }
-          return {
-            ok: true,
-            message: res.data.message,
-            deliveredToBridge: serverDeliveredBridge,
-          };
+          if (res.ok && res.data?.message) {
+            let delivered = Boolean(res.data.bridgePushActive);
+            if (opts.role === 'rami' && !delivered && snap.localBridgeReachable && localBridgeUrlRef.current) {
+              const direct = await safeJsonFetch(
+                `${localBridgeUrlRef.current}/api/send-manual`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    chatId: opts.chatId,
+                    text: opts.text,
+                    senderName: opts.senderName || operator.name,
+                  }),
+                },
+                2500
+              );
+              delivered = direct.ok;
+            }
+            return { ok: true, message: res.data.message, deliveredToBridge: delivered };
+          }
         }
       }
 
-      // 404 / Offline / Direct Local Bridge + Firebase RTDB fallback
+      // Direct Firebase RTDB + verified local bridge fallback
       const nowTs = Date.now();
       const nowHm = getNowILHm();
       const fallbackMsg: FirebaseMessageRecord = {
@@ -877,7 +951,7 @@ export function useFirebaseRealtimeLayer(
       );
 
       let directOk = false;
-      if (opts.role === 'rami' && localBridgeUrlRef.current) {
+      if (opts.role === 'rami' && snap.localBridgeReachable && localBridgeUrlRef.current) {
         const direct = await safeJsonFetch(
           `${localBridgeUrlRef.current}/api/send-manual`,
           {
@@ -895,10 +969,10 @@ export function useFirebaseRealtimeLayer(
       }
 
       const safeChatKey = sanitizeFirebaseKey(opts.chatId);
-      await putFirebaseDirect(rtdbUrlRef.current, `messages/${safeChatKey}/${fallbackMsg.id}`, fallbackMsg);
+      await putFirebaseRtdbDirect(rtdbUrlRef.current, `messages/${safeChatKey}/${fallbackMsg.id}`, fallbackMsg);
       if (opts.role === 'rami' && !directOk) {
         const outId = `out-${nowTs}`;
-        await putFirebaseDirect(rtdbUrlRef.current, `outbox/${outId}`, {
+        await putFirebaseRtdbDirect(rtdbUrlRef.current, `outbox/${outId}`, {
           id: outId,
           chatId: opts.chatId,
           text: opts.text,
@@ -922,6 +996,7 @@ export function useFirebaseRealtimeLayer(
       hotReloadEnabled: boolean;
       noaAutoReplyEnabled?: boolean;
       defaultParallelRule: ParallelInterventionRule;
+      menuDesign?: MenuDesignConfig;
       diffSummary: string;
     }): Promise<{ ok: boolean; error?: string; hotReloadRevision?: number }> => {
       setLastRbacError(null);
@@ -936,8 +1011,8 @@ export function useFirebaseRealtimeLayer(
           ? payload.noaAutoReplyEnabled
           : cloudConfigRef.current.noaAutoReplyEnabled ?? true;
 
-      // Also push directly to connected local bridge if reachable
-      if (localBridgeUrlRef.current) {
+      const snap = getTransportSnapshot();
+      if (snap.localBridgeReachable && localBridgeUrlRef.current) {
         safeJsonFetch(
           `${localBridgeUrlRef.current}/api/hot-reload-apply`,
           {
@@ -952,7 +1027,7 @@ export function useFirebaseRealtimeLayer(
         ).catch(() => {});
       }
 
-      if (apiAvailableRef.current) {
+      if (isApiAvailable()) {
         const res = await safeJsonFetch<{
           ok?: boolean;
           error?: string;
@@ -977,10 +1052,8 @@ export function useFirebaseRealtimeLayer(
           }
           return { ok: true, hotReloadRevision: res.data?.hotReloadRevision };
         }
-        apiAvailableRef.current = false;
       }
 
-      // Clean 404 / Firebase RTDB direct fallback
       const nextRev = (syncStatus.hotReloadRevision || 1) + 1;
       const nextCfg: CloudConfigPayload = {
         tools: payload.tools,
@@ -989,6 +1062,7 @@ export function useFirebaseRealtimeLayer(
         hotReloadEnabled: payload.hotReloadEnabled,
         noaAutoReplyEnabled: nextAutoReply,
         defaultParallelRule: payload.defaultParallelRule,
+        menuDesign: payload.menuDesign ?? cloudConfigRef.current.menuDesign,
       };
       setCloudConfig(nextCfg);
       setSyncStatus((prev) => ({
@@ -996,7 +1070,7 @@ export function useFirebaseRealtimeLayer(
         hotReloadRevision: nextRev,
         lastSyncedAt: getNowILHm(),
       }));
-      await putFirebaseDirect(rtdbUrlRef.current, 'cloudConfig/current', {
+      await putFirebaseRtdbDirect(rtdbUrlRef.current, 'cloudConfig/current', {
         ...nextCfg,
         hotReloadRevision: nextRev,
         updatedAt: new Date().toISOString(),
@@ -1033,7 +1107,7 @@ export function useFirebaseRealtimeLayer(
         return { ok: false, error: msg };
       }
 
-      if (apiAvailableRef.current) {
+      if (isApiAvailable()) {
         const res = await safeJsonFetch<{ ok?: boolean; error?: string; message?: string }>(
           '/api/cloud-config/rollback',
           {
@@ -1055,7 +1129,6 @@ export function useFirebaseRealtimeLayer(
           }
           return { ok: true };
         }
-        apiAvailableRef.current = false;
       }
 
       const target = versions.find((v) => v.versionId === versionId);
@@ -1067,9 +1140,10 @@ export function useFirebaseRealtimeLayer(
         hotReloadEnabled: target.hotReloadEnabled,
         noaAutoReplyEnabled: target.noaAutoReplyEnabled ?? true,
         defaultParallelRule: target.defaultParallelRule,
+        menuDesign: target.menuDesign,
       };
       setCloudConfig(restoredCfg);
-      await putFirebaseDirect(rtdbUrlRef.current, 'cloudConfig/current', {
+      await putFirebaseRtdbDirect(rtdbUrlRef.current, 'cloudConfig/current', {
         ...restoredCfg,
         updatedAt: new Date().toISOString(),
       });
@@ -1088,6 +1162,7 @@ export function useFirebaseRealtimeLayer(
     localBridgeUrl,
     setLocalBridgeUrl,
     syncWithLocalBridge,
+    setAllowLocalBridge,
     lastRbacError,
     clearRbacError: () => setLastRbacError(null),
     updateChatSettings,

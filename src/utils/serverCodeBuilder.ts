@@ -1,4 +1,12 @@
-import { BehaviorRuleDef, CodeModuleBlock, ParsedEnvConfig, ServerToolDef } from '../types/studio';
+import type {
+  BehaviorRuleDef,
+  CodeModuleBlock,
+  MenuDesignConfig,
+  ParsedEnvConfig,
+  ServerToolDef,
+} from '../types/studio';
+import type { StudioMediaAsset } from './mediaStudio';
+import { DEFAULT_MENU_DESIGN, normalizeMediaAssetList } from './menuDesigner';
 
 function escapeJsSingle(str: string): string {
   return String(str || '')
@@ -56,10 +64,54 @@ export interface BuildServerCodeOptions {
   systemPrompt?: string;
   dedupeGeminiKeys: boolean;
   moduleOverrides: Record<string, string>;
+  menuDesign?: MenuDesignConfig;
+  mediaAssets?: StudioMediaAsset[];
 }
 
 export function buildServerModules(opts: BuildServerCodeOptions): CodeModuleBlock[] {
-  const { env, tools, behaviorRules = [], systemPrompt = '', dedupeGeminiKeys, moduleOverrides } = opts;
+  const {
+    env,
+    tools,
+    behaviorRules = [],
+    systemPrompt = '',
+    dedupeGeminiKeys,
+    moduleOverrides,
+    menuDesign = DEFAULT_MENU_DESIGN,
+    mediaAssets,
+  } = opts;
+
+  const resolvedMedia = normalizeMediaAssetList(mediaAssets);
+  const activeMenuRoutes = menuDesign.routes.filter((r) => r.enabled);
+  const mediaUrlsLiteral = resolvedMedia
+    .map((m) => `  ${m.key}: process.env.MEDIA_${m.key} || '${escapeJsSingle(m.imageUrl)}'`)
+    .join(',\n');
+  const menuGreetingKnownJs = escapeJsSingle(menuDesign.greetingKnownTemplate);
+  const menuGreetingGuestJs = escapeJsSingle(menuDesign.greetingGuest);
+  const menuRouteLinesJs = activeMenuRoutes
+    .map(
+      (r) =>
+        `    '${escapeJsSingle(r.emoji)} *${escapeJsSingle(r.title)}*${
+          r.description ? ` (${escapeJsSingle(r.description)})` : ''
+        }'`
+    )
+    .join(',\n');
+  const menuTriggerRegexStr =
+    menuDesign.triggerKeywords
+      .split('|')
+      .map((k) => k.trim())
+      .filter(Boolean)
+      .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('|') || '0|תפריט|התחל|חזור|שלום|היי|הי|בוקר טוב';
+  const menuRouteBranchesJs = activeMenuRoutes
+    .map((r) => {
+      const escapedDigit = r.digit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const replyStr = escapeJsSingle(r.followUpReply);
+      const sendExpr = r.attachMediaKey
+        ? `      await sendMediaAssetByKey(msg.from, '${escapeJsSingle(r.attachMediaKey)}', '${replyStr}');`
+        : `      await sendAsNoa(msg.from, '${replyStr}');`;
+      return `    if (/^${escapedDigit}$/i.test(text)) {\n      setCustomerStage(msg.from, '${escapeJsSingle(r.stageId)}');\n${sendExpr}\n      return;\n    }`;
+    })
+    .join('\n');
 
   const activeRulesCode = JSON.stringify(
     behaviorRules.filter((r) => r.enabled).map((r) => ({ id: r.id, title: r.title, instruction: r.instruction, category: r.category })),
@@ -177,24 +229,23 @@ function formatNoaWhatsAppReply({ emoji = '👤', headline = '', bullets = [], b
 globalThis.formatNoaWhatsAppReply = formatNoaWhatsAppReply;
 
 const MEDIA_URLS = {
-  WELCOME_CARD: process.env.MEDIA_WELCOME_CARD || '',
-  WELCOME_CARD_INVEST: process.env.MEDIA_WELCOME_CARD_INVEST || '',
-  BRANCH_TALMED: process.env.MEDIA_BRANCH_TALMED || ''
+${mediaUrlsLiteral}
 };
 
 function buildDesignedMenuText(profile) {
   const name = String((profile && (profile.firstName || profile.customerName)) || '').trim();
-  const known = profile && profile.found !== false && name;
+  const known = Boolean(profile && profile.found !== false && name);
+  const greeting = known
+    ? '${menuGreetingKnownJs}'.replace(/\\{\\{name\\}\\}/g, name)
+    : '${menuGreetingGuestJs}';
   return [
-    'ברוך הבא ל-*ח. סבן חומרי בניין (1994)* 🏗️',
-    known ? \`שלום \${name} 👋\` : 'שלום רב 👋',
-    'איך אוכל לעזור לך היום? בחר מסלול:',
-    '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
-    '1️⃣ מסלול 1: הזמנה חדשה',
-    '2️⃣ מסלול 2: עזרה בהקמת הזמנה',
-    '3️⃣ מסלול 3: פנייה פרטית לראמי',
-    '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
-    '👉 *השב בספרה 1, 2 או 3* (0 לחזרה לתפריט)'
+    '${escapeJsSingle(menuDesign.headerTitle)}',
+    greeting,
+    '${escapeJsSingle(menuDesign.introSubtitle)}',
+    '${escapeJsSingle(menuDesign.dividerLine)}',
+${menuRouteLinesJs},
+    '${escapeJsSingle(menuDesign.dividerLine)}',
+    '${escapeJsSingle(menuDesign.footerPrompt)}'
   ].join('\\n');
 }`,
     },
@@ -479,6 +530,31 @@ function toGeminiSchema(s) {
 }
 const toolSchema = (t) => ({ type: 'object', properties: t.props, required: t.required });
 
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.0-flash';
+const geminiCooldownUntil = new Map();
+
+async function callGeminiOnce({ key, model, system, contents, decls }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(\`https://generativelanguage.googleapis.com/v1beta/models/\${model}:generateContent?key=\${key}\`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents,
+        ...(decls.length ? { tools: [{ functionDeclarations: decls }] } : {}),
+        generationConfig: { temperature: 0.3 }
+      })
+    });
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function geminiLoop({ system, toolNames, history, userText, ctx }) {
   const keys = RAW_GEMINI_KEYS.length ? RAW_GEMINI_KEYS : [GEMINI_API_KEY, GEMINI_BACKUP_KEY].filter(Boolean);
   const decls = toolNames.map((n) => ({
@@ -488,25 +564,32 @@ async function geminiLoop({ system, toolNames, history, userText, ctx }) {
   }));
   const contents = history.map((h) => ({ role: h.role === 'assistant' ? 'model' : 'user', parts: [{ text: h.text }] }));
   contents.push({ role: 'user', parts: [{ text: userText }] });
+  const modelsToTry = GEMINI_FALLBACK_MODEL && GEMINI_FALLBACK_MODEL !== GEMINI_MODEL
+    ? [GEMINI_MODEL, GEMINI_FALLBACK_MODEL]
+    : [GEMINI_MODEL];
 
   for (let round = 0; round < BRAIN_MAX_ROUNDS; round++) {
     let data = null;
-    for (const key of keys) {
-      const res = await fetch(\`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=\${key}\`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: system }] },
-          contents,
-          ...(decls.length ? { tools: [{ functionDeclarations: decls }] } : {}),
-          generationConfig: { temperature: 0.3 }
-        })
-      });
-      if (res.ok) {
-        data = await res.json();
-        break;
+    outerLoop:
+    for (const model of modelsToTry) {
+      for (const key of keys) {
+        const cooldownKey = \`\${model}:\${key.slice(-6)}\`;
+        const waitUntil = geminiCooldownUntil.get(cooldownKey) || 0;
+        if (Date.now() < waitUntil) continue;
+        try {
+          const res = await callGeminiOnce({ key, model, system, contents, decls });
+          if (res.ok) {
+            data = await res.json();
+            break outerLoop;
+          }
+          console.warn(\`Gemini brain HTTP \${res.status} (\${model})\`);
+          if (res.status === 429) {
+            geminiCooldownUntil.set(cooldownKey, Date.now() + 60000);
+          }
+        } catch (err) {
+          console.warn(\`Gemini brain request error (\${model}):\`, err?.name || err?.message);
+        }
       }
-      console.warn('Gemini brain HTTP', res.status);
     }
     if (!data) return null;
     const parts = data.candidates?.[0]?.content?.parts || [];
@@ -1069,7 +1152,48 @@ function startCloudHotReloadPoller() {
   }, 6000);
 }
 
-async function sendAsNoa(jid, text) {
+async function patchWhatsAppPageCompat(client) {
+  try {
+    if (!client || !client.pupPage) return;
+    await client.pupPage.evaluate(() => {
+      const w = window;
+      if (typeof w.require === 'function') {
+        const mods = ['WAWebStatusRankingGating', 'WAWebStatusRanking', 'WAWebLinkPreview'];
+        for (const modName of mods) {
+          try {
+            const m = w.require(modName);
+            if (m && typeof m.canCheckStatusRankingPosterGating !== 'function') {
+              m.canCheckStatusRankingPosterGating = () => false;
+            }
+          } catch (_) {}
+        }
+      }
+      if (w.WWebJS && typeof w.WWebJS.sendMessage === 'function' && !w.WWebJS.__noaPatched) {
+        const origSendMessage = w.WWebJS.sendMessage.bind(w.WWebJS);
+        w.WWebJS.sendMessage = async (...args) => {
+          try {
+            return await origSendMessage(...args);
+          } catch (err) {
+            if (String(err?.message || '').includes('canCheckStatusRankingPosterGating')) {
+              const mods = ['WAWebStatusRankingGating', 'WAWebStatusRanking'];
+              for (const modName of mods) {
+                try {
+                  const m = w.require?.(modName);
+                  if (m) m.canCheckStatusRankingPosterGating = () => false;
+                } catch (_) {}
+              }
+              return await origSendMessage(...args);
+            }
+            throw err;
+          }
+        };
+        w.WWebJS.__noaPatched = true;
+      }
+    }).catch(() => {});
+  } catch (_) {}
+}
+
+async function sendAsNoa(jid, text, options = {}) {
   if (String(jid || '').includes('@g.us')) {
     console.log('🔇 [חסימת קבוצה הרמטית]: נמנע מענה בקבוצה ' + jid);
     return null;
@@ -1082,15 +1206,27 @@ async function sendAsNoa(jid, text) {
     console.log('✋ [מצב השתלטות ראמי]: נועה מושהית בשיחה ' + jid);
     return null;
   }
-  registerNoaOutgoingMessage(text);
+  if (text && typeof text === 'string') registerNoaOutgoingMessage(text);
   const activeClient = (typeof isNoaReady !== 'undefined' && isNoaReady && clientNoa) ? clientNoa : clientRami;
   if (!activeClient) throw new Error('אין מופע WhatsApp מחובר');
-  const sent = await activeClient.sendMessage(jid, text, { sendSeen: false });
+  const sendOpts = { sendSeen: false, linkPreview: false, ...options };
+  let sent = null;
+  try {
+    sent = await activeClient.sendMessage(jid, text || '', sendOpts);
+  } catch (err) {
+    if (String(err?.message || '').includes('canCheckStatusRankingPosterGating')) {
+      console.warn('⚠️ זוהתה שגיאת WhatsApp Web Gating — מתקן אוטומטית ומנסה שוב...');
+      await patchWhatsAppPageCompat(activeClient);
+      sent = await activeClient.sendMessage(jid, text || '', sendOpts);
+    } else {
+      throw err;
+    }
+  }
   syncEventToCanvasAndFirebase({
     chatId: jid,
     phone: normPhoneForApi(jid),
     senderName: 'נועה AI',
-    text,
+    text: typeof text === 'string' ? text : '[מדיה/קובץ]',
     role: 'noa',
     source: 'נועה AI',
     chatType: 'private',
@@ -1111,6 +1247,49 @@ async function broadcastToDispatchGroup(text) {
   const activeClient = (typeof isNoaReady !== 'undefined' && isNoaReady && clientNoa) ? clientNoa : clientRami;
   if (!activeClient) return null;
   return activeClient.sendMessage(DISPATCH_GROUP_ID, text, { sendSeen: false });
+}
+
+async function sendMediaAssetByKey(jid, assetKey, captionText = '') {
+  if (String(jid || '').includes('@g.us') || isHarelBlocked(jid) || isChatTakeoverActive(jid)) {
+    return false;
+  }
+  const url = MEDIA_URLS[assetKey] || '';
+  const activeClient = (typeof isNoaReady !== 'undefined' && isNoaReady && clientNoa) ? clientNoa : clientRami;
+  if (url && activeClient && typeof MessageMedia !== 'undefined') {
+    try {
+      const media = await MessageMedia.fromUrl(url, { unsafeMime: true });
+      if (captionText) registerNoaOutgoingMessage(captionText);
+      const sent = await activeClient.sendMessage(jid, media, { caption: captionText || undefined, sendSeen: false });
+      syncEventToCanvasAndFirebase({
+        chatId: jid,
+        phone: normPhoneForApi(jid),
+        senderName: 'נועה AI',
+        text: captionText || \`[כרטיס מדיה: \${assetKey}]\`,
+        role: 'noa',
+        source: \`נועה AI · \${assetKey}\`,
+        chatType: 'private',
+        waMessageId: sent?.id?._serialized || ('media_' + Date.now()),
+        readStatus: 'sent',
+        acked: false
+      }).catch(() => {});
+      return true;
+    } catch (err) {
+      console.warn('⚠️ שליחת מדיה נכשלה, עובר לגיבוי טקסט:', err.message);
+    }
+  }
+  if (captionText) {
+    await sendAsNoa(jid, captionText);
+  }
+  return false;
+}
+
+async function sendProMenuWithWelcomeCard(jid, profile) {
+  const menuText = buildDesignedMenuText(profile);
+  if (${menuDesign.sendMediaWithMenu ? 'true' : 'false'}) {
+    return await sendMediaAssetByKey(jid, '${escapeJsSingle(menuDesign.heroMediaKey)}', menuText);
+  }
+  await sendAsNoa(jid, menuText);
+  return true;
 }
 
 async function handleCustomerAgentMessage(msg) {
@@ -1176,28 +1355,14 @@ async function handleCustomerAgentMessage(msg) {
   }
 
   const currentStage = getCustomerStage(msg.from);
-  if (/^(0|תפריט|התחל|חזור|שלום|היי|הי|בוקר טוב)$/i.test(text)) {
+  if (/^(${menuTriggerRegexStr})$/i.test(text)) {
     setCustomerStage(msg.from, 'ROOT');
-    await sendAsNoa(msg.from, buildDesignedMenuText(profile));
+    await sendProMenuWithWelcomeCard(msg.from, profile);
     return;
   }
 
   if (!currentStage || currentStage === 'ROOT') {
-    if (/^[1１]$/.test(text)) {
-      setCustomerStage(msg.from, 'NEW_ORDER');
-      await sendAsNoa(msg.from, 'מצוין 🏗️ *מסלול 1: הזמנה חדשה* — כתוב לי שם לקוח, כתובת האתר ורשימת החומרים.');
-      return;
-    }
-    if (/^[2２]$/.test(text)) {
-      setCustomerStage(msg.from, 'ASSISTED_ORDER');
-      await sendAsNoa(msg.from, 'בשמחה 🛠️ *מסלול 2: עזרה בהקמת הזמנה* — לאיזה שלב עבודה אתה צריך חומרים?');
-      return;
-    }
-    if (/^[3３]$/.test(text)) {
-      setCustomerStage(msg.from, 'RAMI_PRIVATE_MENU');
-      await sendAsNoa(msg.from, '👨‍💼 *מסלול 3: פנייה פרטית לראמי* — השב 1 לקביעת פגישה בסניף התלמיד 6 או 2 לפתיחת משימה.');
-      return;
-    }
+${menuRouteBranchesJs}
   }
 
   if (brainAvailable()) {
@@ -1210,7 +1375,7 @@ async function handleCustomerAgentMessage(msg) {
   }
 
   setCustomerStage(msg.from, 'ROOT');
-  await sendAsNoa(msg.from, buildDesignedMenuText(profile));
+  await sendProMenuWithWelcomeCard(msg.from, profile);
 }`,
     },
     {
@@ -1465,7 +1630,8 @@ function initWhatsAppClients() {
     } catch (_) {}
   });
 
-  clientNoa.on('ready', () => {
+  clientNoa.on('ready', async () => {
+    await patchWhatsAppPageCompat(clientNoa);
     isNoaReady = true;
     console.log('✅ נועה AI v2 מחוברת לוואטסאפ ומסונכרנת לקנבס!');
     startNoaTasksEngine();
@@ -1523,6 +1689,37 @@ function initWhatsAppClients() {
     console.error('❌ אתחול WhatsApp נכשל:', err.message);
   });
 }
+
+app.get('/api/tools', (_req, res) => {
+  res.json({
+    ok: true,
+    count: Object.keys(BRAIN_TOOLS).length,
+    tools: BRAIN_TOOLS,
+    toolsets: BRAIN_TOOLSETS,
+    revision: cloudHotReloadRevision
+  });
+});
+
+app.post('/api/hot-reload-tools', (req, res) => {
+  const { tools: nextTools, toolsets: nextToolsets } = req.body || {};
+  if (nextTools && typeof nextTools === 'object') {
+    for (const [name, def] of Object.entries(nextTools)) {
+      if (def && typeof def === 'object') {
+        BRAIN_TOOLS[name] = {
+          description: String(def.description || ''),
+          props: def.props && typeof def.props === 'object' ? def.props : {},
+          required: Array.isArray(def.required) ? def.required : []
+        };
+      }
+    }
+  }
+  if (nextToolsets && typeof nextToolsets === 'object') {
+    if (Array.isArray(nextToolsets.customer)) BRAIN_TOOLSETS.customer = nextToolsets.customer;
+    if (Array.isArray(nextToolsets.owner)) BRAIN_TOOLSETS.owner = nextToolsets.owner;
+  }
+  cloudHotReloadRevision += 1;
+  return res.json({ ok: true, count: Object.keys(BRAIN_TOOLS).length, revision: cloudHotReloadRevision });
+});
 
 app.post('/api/hot-reload-apply', (req, res) => {
   const { systemPrompt: nextPrompt, noaAutoReplyEnabled: nextAuto, takeoverChats } = req.body || {};

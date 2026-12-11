@@ -1,6 +1,7 @@
 import { AutoRepairResult, FileDiagnosticReport, ParsedEnvConfig, ServerToolDef } from '../types/studio';
 import { validateJavaScriptSyntax } from './syntaxValidator';
 import { autoRepairServerCode } from './autoRepairEngine';
+import { extractToolsFromServerCode } from './serverToolPatcher';
 
 export interface AnalyzedUploadResult {
   report: FileDiagnosticReport;
@@ -185,28 +186,16 @@ export function analyzeUploadedFile(
       envPatch.gasToken = gasTokenMatch[1];
     }
 
-    // Detect any custom tool names defined in BRAIN_TOOLS that aren't in currentTools
-    const brainToolsMatch = content.match(/const\s+BRAIN_TOOLS\s*=\s*\{([\s\S]*?)\n\};/);
-    if (brainToolsMatch) {
-      const toolKeyMatches = Array.from(brainToolsMatch[1].matchAll(/^\s{2}([a-zA-Z0-9_]+)\s*:\s*\{/gm));
+    // Extract full BRAIN_TOOLS + BRAIN_TOOLSETS definitions including params, enums, and circles
+    if (content.includes('BRAIN_TOOLS')) {
+      const parsedTools = extractToolsFromServerCode(content, currentTools);
       const existingNames = new Set(currentTools.map((t) => t.name));
-      for (const m of toolKeyMatches) {
-        const toolName = m[1];
-        if (!existingNames.has(toolName)) {
-          extractedTools.push({
-            id: `imported-${toolName}-${Date.now()}`,
-            name: toolName,
-            description: `כלי שיובא אוטומטית מהקובץ ${fileName}`,
-            circle: 'customer',
-            gasAction: toolName,
-            gasMethod: 'GET',
-            params: [],
-            isCore: false,
-          });
-        }
-      }
-      if (extractedTools.length > 0) {
-        appliedFixes.push(`יובאו ${extractedTools.length} כלים נוספים מהגדרת BRAIN_TOOLS`);
+      const newOnes = parsedTools.filter((t) => !existingNames.has(t.name));
+      extractedTools.push(...newOnes);
+      if (newOnes.length > 0) {
+        appliedFixes.push(`יובאו ${newOnes.length} כלים עם פרמטרים והרשאות מתוך BRAIN_TOOLS`);
+      } else {
+        appliedFixes.push(`סונכרנו ${parsedTools.length} כלים פעילים מתוך BRAIN_TOOLS בקובץ`);
       }
     }
   }
